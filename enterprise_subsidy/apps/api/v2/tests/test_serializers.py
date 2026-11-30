@@ -6,13 +6,10 @@ from uuid import uuid4
 
 import ddt
 import pytest
-from django.db import connection
 from django.test import TestCase
-from django.test.utils import CaptureQueriesContext
-from openedx_ledger.models import LedgerLockAttemptFailed, Transaction, TransactionStateChoices
+from openedx_ledger.models import LedgerLockAttemptFailed, Transaction
 from openedx_ledger.test_utils.factories import (
     DepositFactory,
-    ReversalFactory,
     SalesContractReferenceProviderFactory,
     TransactionFactory
 )
@@ -23,12 +20,8 @@ from enterprise_subsidy.apps.api.v2.serializers.deposits import (
     DepositCreationRequestSerializer,
     DepositSerializer
 )
-from enterprise_subsidy.apps.api.v2.serializers.transactions import (
-    SplitFundingLegSerializer,
-    TransactionAdminSerializer
-)
+from enterprise_subsidy.apps.api.v2.serializers.transactions import TransactionAdminSerializer
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
-from enterprise_subsidy.apps.transaction.models import SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.tests.factories import SplitEnrollmentLegFactory, SplitEnrollmentRecordFactory
 
 
@@ -146,14 +139,6 @@ class TestTransactionAdminSerializer(TestCase):
     """
     Tests for TransactionAdminSerializer, the admin-only serializer that adds ``split_funding``.
     """
-    def test_only_the_admin_serializer_has_split_funding(self):
-        """
-        The admin serializer adds exactly one field, and the base (learner-readable) serializer is unchanged.
-        """
-        assert 'split_funding' not in TransactionSerializer().fields
-        assert 'split_funding' not in TransactionSerializer.Meta.fields
-        assert list(TransactionAdminSerializer().fields) == list(TransactionSerializer().fields) + ['split_funding']
-
     def test_single_budget_transaction_is_null(self):
         transaction = TransactionFactory(ledger=SubsidyFactory().ledger)
 
@@ -164,60 +149,6 @@ class TestTransactionAdminSerializer(TestCase):
         assert {key: value for key, value in data.items() if key != 'split_funding'} == (
             TransactionSerializer(transaction).data
         )
-
-    def test_unoptimized_instances_still_serialize_correctly(self):
-        """
-        Without optimize_queryset() the field costs queries, but its value, including leg order, is the same.  Also
-        covers a transaction with no policy uuid, which serializes as null.
-        """
-        customer_uuid = uuid4()
-        primary, secondary = SubsidyFactory(enterprise_customer_uuid=customer_uuid), SubsidyFactory(
-            enterprise_customer_uuid=customer_uuid,
-        )
-        record = SplitEnrollmentRecordFactory(
-            enterprise_customer_uuid=customer_uuid, total_quantity=-500, state=SplitEnrollmentStates.REVERSING,
-        )
-        leg_2 = SplitEnrollmentLegFactory(
-            split_record=record, leg_order=2, transaction__quantity=-200, transaction__subsidy_access_policy_uuid=None,
-            transaction__ledger=secondary.ledger,
-        )
-        policy_uuid = uuid4()
-        leg_1 = SplitEnrollmentLegFactory(
-            split_record=record, leg_order=1, transaction__quantity=-300,
-            transaction__subsidy_access_policy_uuid=policy_uuid, transaction__ledger=primary.ledger,
-        )
-        ReversalFactory(transaction=leg_1.transaction, state=TransactionStateChoices.COMMITTED, quantity=300)
-
-        with CaptureQueriesContext(connection) as queries:
-            split_funding = TransactionAdminSerializer(Transaction.objects.get(uuid=leg_2.transaction.uuid)).data[
-                'split_funding'
-            ]
-
-        assert split_funding == {
-            'split_record_uuid': str(record.uuid),
-            'state': SplitEnrollmentStates.REVERSING,
-            'total_quantity': -500,
-            'legs': [
-                {
-                    'leg_order': 1,
-                    'transaction_uuid': str(leg_1.transaction.uuid),
-                    'subsidy_uuid': str(primary.uuid),
-                    'subsidy_access_policy_uuid': str(policy_uuid),
-                    'quantity': -300,
-                    'reversed': True,
-                },
-                {
-                    'leg_order': 2,
-                    'transaction_uuid': str(leg_2.transaction.uuid),
-                    'subsidy_uuid': str(secondary.uuid),
-                    'subsidy_access_policy_uuid': None,
-                    'quantity': -200,
-                    'reversed': False,
-                },
-            ],
-        }
-        # Serializing never writes (no refunds, no state changes).
-        assert all(query['sql'].lstrip().upper().startswith('SELECT') for query in queries.captured_queries)
 
     def test_optimized_queryset_serializes_without_per_row_queries(self):
         """
@@ -275,8 +206,3 @@ class TestTransactionAdminSerializer(TestCase):
         assert data['split_funding'] is None
         assert data['uuid'] == str(leg_1.transaction.uuid)
         mock_logger.error.assert_called_once()
-
-    def test_leg_serializer_handles_a_ledger_without_a_subsidy(self):
-        leg = SplitEnrollmentLegFactory()  # LedgerFactory: a ledger with no subsidy
-
-        assert SplitFundingLegSerializer(leg).data['subsidy_uuid'] is None

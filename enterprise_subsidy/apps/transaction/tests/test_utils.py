@@ -148,12 +148,6 @@ class TransactionUtilsTestCase(TestCase):
             transaction,
         ) == expected_refundable
 
-
-@ddt.ddt
-class IsTransactionReversedTestCase(TestCase):
-    """
-    Tests for is_transaction_reversed(), the shared "reversed" rule.
-    """
     @ddt.data(
         (None, False),
         (TransactionStateChoices.COMMITTED, True),
@@ -161,15 +155,16 @@ class IsTransactionReversedTestCase(TestCase):
         (TransactionStateChoices.FAILED, False),
     )
     @ddt.unpack
-    def test_only_a_committed_reversal_counts(self, reversal_state, expected):
+    def test_is_transaction_reversed(self, reversal_state, expected):
+        """
+        Only a committed reversal counts, and no transaction at all is not reversed.
+        """
         transaction = TransactionFactory(ledger=LedgerFactory(), quantity=-100)
         if reversal_state:
             ReversalFactory(transaction=transaction, state=reversal_state, quantity=100)
             transaction.refresh_from_db()
 
         assert is_transaction_reversed(transaction) is expected
-
-    def test_no_transaction_is_not_reversed(self):
         assert is_transaction_reversed(None) is False
 
 

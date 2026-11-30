@@ -1159,7 +1159,11 @@ class TransactionViewSetTests(APITestBase):
     def test_retrieve_access(self, role, request_pk, expected_response_status, expected_response_uuid):
         """
         Test retrieve Transactions permissions.
+
+        subsidy_1_transaction_1 is a leg of a split, yet this learner-readable endpoint never returns split_funding
+        (ENT-12419): only the v2 admin list does, on request.
         """
+        SplitEnrollmentLegFactory(transaction=self.subsidy_1_transaction_1)
         if role == "admin":
             self.set_up_admin()
         elif role == "learner":
@@ -1171,6 +1175,7 @@ class TransactionViewSetTests(APITestBase):
         assert response.status_code == expected_response_status
         if response.status_code < 300:
             assert response.json()["uuid"] == expected_response_uuid
+            assert "split_funding" not in response.json()
 
     def test_retrieve_invalid_uuid(self):
         """
@@ -1937,21 +1942,3 @@ class ContentMetadataViewSetTests(APITestBase):
                     'skip_customer_fetch': True,
                 },
             )
-
-
-class TransactionDetailSplitFundingTests(APITestMixin):
-    """
-    The learner-readable /api/v1/transactions/<uuid>/ never includes ``split_funding``, even for a leg of a split
-    (ENT-12419 acceptance criterion). This checks the view's serializer choice, which a serializer test can't.
-    """
-    def test_detail_of_a_split_leg_has_no_split_funding(self):
-        self.set_up_learner()
-        subsidy = SubsidyFactory(enterprise_customer_uuid=self.enterprise_uuid)
-        leg = SplitEnrollmentLegFactory(
-            transaction__ledger=subsidy.ledger, transaction__lms_user_id=STATIC_LMS_USER_ID,
-        )
-
-        response = self.client.get(reverse('api:v1:transaction-detail', kwargs={'uuid': str(leg.transaction.uuid)}))
-
-        assert response.status_code == status.HTTP_200_OK
-        assert 'split_funding' not in response.json()

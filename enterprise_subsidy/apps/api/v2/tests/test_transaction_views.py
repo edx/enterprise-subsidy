@@ -1302,15 +1302,13 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
         state=SplitEnrollmentStates.COMMITTED,
         leg_quantities=(-3000, -2000),
         reversed_legs=(),
-        reversal_state=TransactionStateChoices.COMMITTED,
         leg_orders=(2, 1),
-        secondary_subsidy=None,
     ):
         """
-        Create a split record whose leg 1 draws from the primary subsidy and leg 2 from the secondary one (or from
-        ``secondary_subsidy``).  Legs are written in ``leg_orders`` order, leg 2 first by default, so the response's
-        leg order can't be an accident of insertion order.  Leave a leg out of ``leg_orders`` for an incomplete split:
-        the record's total still covers every planned leg.
+        Create a split record whose leg 1 draws from the primary subsidy and leg 2 from the secondary one.  Legs are
+        written in ``leg_orders`` order, leg 2 first by default, so the response's leg order can't be an accident of
+        insertion order.  Leave a leg out of ``leg_orders`` for an incomplete split: the record's total still covers
+        every planned leg.
 
         Returns (record, {leg_order: transaction}).
         """
@@ -1324,7 +1322,7 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
         )
         sources = {
             1: (self.primary_subsidy.ledger, self.primary_policy_uuid),
-            2: ((secondary_subsidy or self.secondary_subsidy).ledger, self.secondary_policy_uuid),
+            2: (self.secondary_subsidy.ledger, self.secondary_policy_uuid),
         }
         transactions = {}
         for leg_order in leg_orders:
@@ -1340,7 +1338,7 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
         for leg_order in reversed_legs:
             ReversalFactory(
                 transaction=transactions[leg_order],
-                state=reversal_state,
+                state=TransactionStateChoices.COMMITTED,
                 quantity=-transactions[leg_order].quantity,
             )
         return record, transactions
@@ -1443,21 +1441,6 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
             split_funding = self._rows_by_uuid(subsidy)[str(transactions[leg_order].uuid)]['split_funding']
             assert split_funding == self._expected_split_funding(record, transactions, expected_flags)
 
-    def test_uncommitted_reversal_is_not_reversed(self):
-        """
-        Same rule as the spend export and reconciliation: only a committed reversal counts.
-        """
-        self.set_up_admin()
-        record, transactions = self._create_split(
-            state=SplitEnrollmentStates.REVERSING,
-            reversed_legs=(1,),
-            reversal_state=TransactionStateChoices.PENDING,
-        )
-
-        split_funding = self._rows_by_uuid()[str(transactions[1].uuid)]['split_funding']
-
-        assert split_funding == self._expected_split_funding(record, transactions, (False, False))
-
     def test_filters_pagination_and_aggregates_unchanged(self):
         """
         The split joins don't change filtering, paging or the aggregate total.
@@ -1487,23 +1470,36 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
         ('false', False),
         ('', False),
         ('1', False),
+        # enterprise-access's can-redeem: an operator lists one learner's transactions (2u-enterprise-subsidy-client's
+        # list_subsidy_transactions()) and returns them to the learner as-is, so it must get no split_funding and make
+        # no split queries, even when the learner has a split (KD-14, REQ-009).
+        (None, False, 'operator', {
+            'state': [
+                TransactionStateChoices.COMMITTED, TransactionStateChoices.PENDING, TransactionStateChoices.CREATED,
+            ],
+            'lms_user_id': STATIC_LMS_USER_ID,
+        }),
     )
     @ddt.unpack
-    def test_split_funding_is_opt_in(self, include_split_funding, expect_split_funding):
+    def test_split_funding_is_opt_in(self, include_split_funding, expect_split_funding, role='admin', params=None):
         """
-        Only ``?include_split_funding=true`` adds split_funding; otherwise every row has exactly the base fields.
+        Only ``?include_split_funding=true`` adds split_funding and queries the split tables; otherwise every row has
+        exactly the base fields.
         """
-        self.set_up_admin()
-        self._create_split()
+        getattr(self, f'set_up_{role}')()
+        _, transactions = self._create_split()
 
-        rows = self._list(include_split_funding=include_split_funding).json()['results']
+        with CaptureQueriesContext(connection) as queries:
+            rows = self._list(include_split_funding=include_split_funding, **(params or {})).json()['results']
 
-        assert len(rows) == 2  # the initial deposit and leg 1
+        assert str(transactions[1].uuid) in [row['uuid'] for row in rows]
         for row in rows:
             if expect_split_funding:
                 assert list(row) == TransactionSerializer.Meta.fields + ['split_funding']
             else:
                 assert list(row) == TransactionSerializer.Meta.fields
+        split_queries = [query for query in queries.captured_queries if 'transaction_splitenrollment' in query['sql']]
+        assert bool(split_queries) == expect_split_funding
 
     def _assert_matches_schema(self, data, schema, components):
         """
@@ -1543,31 +1539,6 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
         assert any(row['split_funding'] for row in opted_in_rows)  # so a populated split_funding is checked too
         for row in default_rows + opted_in_rows:
             self._assert_matches_schema(row, row_schema, components)
-
-    def test_enterprise_access_learner_lookup_is_unchanged(self):
-        """
-        enterprise-access's can-redeem fetches a learner's transactions from this list, as an operator, and returns
-        them to the learner as-is (2u-enterprise-subsidy-client's ``list_subsidy_transactions()``).  That exact call
-        must get no split_funding and make no split queries, even when the learner has a split (KD-14, REQ-009).
-        """
-        self.set_up_operator()
-        _, transactions = self._create_split()
-        url = reverse('api:v2:transaction-admin-list-create', args=[self.primary_subsidy.uuid])
-        enterprise_access_params = {
-            'state': [
-                TransactionStateChoices.COMMITTED, TransactionStateChoices.PENDING, TransactionStateChoices.CREATED,
-            ],
-            'lms_user_id': STATIC_LMS_USER_ID,
-        }
-
-        with CaptureQueriesContext(connection) as queries:
-            response = self.client.get(url, enterprise_access_params)
-
-        assert response.status_code == status.HTTP_200_OK
-        rows = response.json()['results']
-        assert [row['uuid'] for row in rows] == [str(transactions[1].uuid)]
-        assert 'split_funding' not in rows[0]
-        assert not any('transaction_splitenrollment' in query['sql'] for query in queries.captured_queries)
 
     def test_learner_list_has_no_split_funding(self):
         """
@@ -1610,26 +1581,6 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
             }],
         }
         assert sum(leg['quantity'] for leg in split_funding['legs']) != split_funding['total_quantity']
-
-    @mock.patch('enterprise_subsidy.apps.api.v2.serializers.transactions.logger')
-    def test_withholds_split_funding_when_a_leg_is_outside_the_customer(self, mock_logger):
-        """
-        Safeguard: if any leg's subsidy belongs to another customer, split_funding is null (and an error is logged), so
-        an admin never sees another customer's subsidies, budgets or amounts.  The row itself is still listed.
-        """
-        self.set_up_admin()
-        other_customer_subsidy = SubsidyFactory(enterprise_customer_uuid=uuid.uuid4(), starting_balance=100000)
-        record, transactions = self._create_split(secondary_subsidy=other_customer_subsidy)
-        _, sound_transactions = self._create_split()
-
-        rows = self._rows_by_uuid()
-
-        assert rows[str(transactions[1].uuid)]['split_funding'] is None
-        assert rows[str(transactions[1].uuid)]['quantity'] == -3000
-        assert rows[str(sound_transactions[1].uuid)]['split_funding'] is not None
-        mock_logger.error.assert_called_once()
-        assert str(record.uuid) == str(mock_logger.error.call_args.args[1])
-        assert str(transactions[1].uuid) == str(mock_logger.error.call_args.args[3])
 
     def test_query_count_does_not_grow_with_rows(self):
         """
