@@ -13,6 +13,56 @@ together fund one enrollment, without changing openedx-ledger.
   reads or writes them yet.
 - **Admin:** read-only, under **Transaction** in the Django admin. Legs are shown inline on the record.
 
+## Admin API visibility (`split_funding`)
+**ENT-12419**, spec KD-13 / REQ-008. `GET /api/v2/subsidies/<uuid>/admin/transactions/?include_split_funding=true`
+adds a read-only `split_funding` to every row, through `TransactionAdminSerializer` in
+`api/v2/serializers/transactions.py`. Without the parameter (or with any value but `true`), rows have exactly the
+base `TransactionSerializer` fields and the list makes no split queries:
+
+```json
+{
+  "split_record_uuid": "…", "state": "committed", "total_quantity": -5000,
+  "legs": [
+    {"leg_order": 1, "transaction_uuid": "…", "subsidy_uuid": "…", "subsidy_access_policy_uuid": "…",
+     "quantity": -3000, "reversed": false},
+    {"leg_order": 2, "transaction_uuid": "…", "subsidy_uuid": "…", "subsidy_access_policy_uuid": "…",
+     "quantity": -2000, "reversed": true}
+  ]
+}
+```
+
+It is `null` for a transaction funded by one subsidy. Each subsidy's list shows only its own leg's row, but both rows
+carry the same split, with every leg. `state` and `total_quantity` come from the record; each leg's amount, subsidy and
+policy come from its own transaction, with ledger signs (spend is negative cents). A leg is `reversed` when its own
+transaction has a committed reversal (`is_transaction_reversed()` in `apps/transaction/utils.py`, shared with the
+spend CSV's "Refunded" status and reconciliation); it is never inferred from the record's state.
+
+- **`total_quantity` may not equal the sum of the legs.** It is the record's planned total. A `pending` or `failed`
+  split can have fewer legs than planned, so API users must not assume the two match.
+- **Every leg must belong to the record's customer.** Nothing in the database enforces it, so the serializer checks
+  each leg's subsidy against `SplitEnrollmentRecord.enterprise_customer_uuid` (using the prefetched subsidies, at no
+  query cost). On a mismatch, or a leg whose ledger has no subsidy, it returns `split_funding: null` and logs an
+  error, rather than show another customer's subsidies, budgets or amounts.
+- **Opt-in, because enterprise-access relays this list to learners.** enterprise-access's can-redeem fetches a
+  learner's transactions from this admin list (the v2 subsidy client's `list_subsidy_transactions()`, called as an
+  operator) and returns them to the learner portal unfiltered, as `redemptions`. If `split_funding` were on by
+  default, learners would receive split details (contrary to KD-14 and REQ-007), and can-redeem would pay for the
+  split queries (REQ-009). Never make it the default, and never pass `include_split_funding` from enterprise-access.
+  The admin portal passes it.
+- **The OpenAPI schema documents rows with `TransactionAdminListItemSerializer`, not `TransactionAdminSerializer`.**
+  drf-spectacular marks read-only fields as required (this repo doesn't set `COMPONENT_NO_READ_ONLY_REQUIRED`), so
+  the runtime serializer's `split_funding` would be documented as always present, although default rows omit it.
+  The documentation-only serializer declares it optional and nullable. A test checks both kinds of response
+  against the generated schema.
+
+- **Admin-only.** The learner-readable `/api/v1/transactions/<uuid>/` and the v2 learner list share the base
+  `TransactionSerializer` and must never include it. Don't add `split_funding` to the base serializer or to
+  `TransactionBaseViewMixin`.
+- **No per-row queries.** When opted in, the view applies `TransactionAdminSerializer.optimize_queryset()`: the
+  split leg and record are joined into the page query, and one prefetch loads every sibling leg with its
+  transaction, subsidy and reversal. Legs are sorted in Python, since `order_by()` on a prefetched manager queries
+  again.
+
 ## Gotchas
 - **One live split per enrollment is enforced by the database.** The unique constraint `unique_live_split` covers
   (customer, learner, content key, `is_live`). `is_live` is True while `pending`, `committed` or `reversing`, and

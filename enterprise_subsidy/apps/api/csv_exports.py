@@ -4,9 +4,10 @@ Streams Learner Credit spend (transactions) as CSV rows, for the admin "Spent" r
 import csv
 from decimal import Decimal
 
-from openedx_ledger.models import TransactionStateChoices, UnitChoices
+from openedx_ledger.models import UnitChoices
 
 from enterprise_subsidy.apps.subsidy.constants import CENTS_PER_DOLLAR
+from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
 
 # https://owasp.org/www-community/attacks/CSV_Injection
 FORMULA_TRIGGER_CHARACTERS = ('=', '+', '-', '@', '\t', '\r', '\n')
@@ -40,10 +41,7 @@ def get_spend_status(transaction):
     A committed reversal means the spend was refunded, as in the admin portal's Spent table. Otherwise the row is
     plain spend: only committed transactions are exported, and "Committed" is ledger jargon admins wouldn't recognize.
     """
-    reversal = getattr(transaction, 'reversal', None)
-    if reversal and reversal.state == TransactionStateChoices.COMMITTED:
-        return 'Refunded'
-    return 'Spent'
+    return 'Refunded' if is_transaction_reversed(transaction) else 'Spent'
 
 
 def format_datetime(value):

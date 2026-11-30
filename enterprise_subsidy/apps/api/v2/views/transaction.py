@@ -28,6 +28,10 @@ from enterprise_subsidy.apps.api.v1.serializers import (
     TransactionCreationRequestSerializer,
     TransactionSerializer
 )
+from enterprise_subsidy.apps.api.v2.serializers.transactions import (
+    TransactionAdminListItemSerializer,
+    TransactionAdminSerializer
+)
 from enterprise_subsidy.apps.fulfillment.api import FulfillmentException
 from enterprise_subsidy.apps.subsidy.api import get_subsidy_by_uuid
 from enterprise_subsidy.apps.subsidy.constants import (
@@ -38,6 +42,9 @@ from enterprise_subsidy.apps.subsidy.constants import (
 from enterprise_subsidy.apps.subsidy.models import ContentNotFoundForCustomerException, PriceValidationError, Subsidy
 
 logger = logging.getLogger(__name__)
+
+# Query parameter that opts the admin transaction list in to ``split_funding``.
+INCLUDE_SPLIT_FUNDING_PARAM = 'include_split_funding'
 
 
 class TransactionBaseViewMixin:
@@ -104,9 +111,28 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
         self.extra_context = {}
         super().__init__(*args, **kwargs)
 
+    def get_queryset(self):
+        """
+        When the request opts in to ``split_funding``, load what it reads, so the list makes no per-row queries.
+        """
+        queryset = super().get_queryset()
+        if self.include_split_funding:
+            queryset = TransactionAdminSerializer.optimize_queryset(queryset)
+        return queryset
+
+    @property
+    def include_split_funding(self):
+        """
+        Whether the request opted in to ``split_funding`` with ``?include_split_funding=true``.
+        """
+        return self.request.query_params.get(INCLUDE_SPLIT_FUNDING_PARAM, '').lower() == 'true'
+
     def get_serializer_class(self):
         if self.request.method.lower() == 'get':
-            return TransactionSerializer
+            # split_funding is opt-in. enterprise-access's can-redeem fetches a learner's transactions from this list
+            # and returns them to the learner as-is, so by default the list keeps today's shape and queries: learners
+            # must not see split details (KD-13, KD-14), and can-redeem must not pay for them (REQ-009).
+            return TransactionAdminSerializer if self.include_split_funding else TransactionSerializer
         if self.request.method.lower() == 'post':
             return TransactionCreationRequestSerializer
         return None
@@ -123,8 +149,18 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
     # For APIView based views, these are get, post, create, etc.
     @extend_schema(
         tags=['transactions'],
+        parameters=[
+            OpenApiParameter(
+                INCLUDE_SPLIT_FUNDING_PARAM, OpenApiTypes.BOOL,
+                description=(
+                    'If true, each transaction includes `split_funding`: the split-funded enrollment it is a leg of, '
+                    'or null. Without it, transactions omit `split_funding`.'
+                ),
+            ),
+        ],
         responses={
-            status.HTTP_200_OK: TransactionSerializer,
+            # Not TransactionAdminSerializer: its read-only split_funding would be documented as required.
+            status.HTTP_200_OK: TransactionAdminListItemSerializer,
             status.HTTP_403_FORBIDDEN: PermissionDenied,
         },
     )
@@ -138,6 +174,9 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
         allows for the inclusion of an `include_aggregates` query parameter,
         which if set to `true`, will include an `aggregates` key in the response
         describing the total quantity of transactions returned in the response `results`.
+
+        Likewise, an `include_split_funding` query parameter set to `true` adds `split_funding` to each transaction.
+        It is opt-in because enterprise-access relays this list's results to learners.
         """
         return super().get(*args, **kwargs)
 

@@ -14,6 +14,7 @@ from openedx_ledger.models import Transaction, TransactionStateChoices
 
 from enterprise_subsidy.apps.subsidy.models import Subsidy
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentRecord, SplitEnrollmentStates
+from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
 
 # A request owns a pending split for at most the worker timeout (300 s), so older ones are stuck.
 PENDING_MAX_AGE = timedelta(minutes=10)
@@ -38,7 +39,8 @@ LEG_SOURCE_ROW = 'leg_row'
 LEG_SOURCE_LEDGER_KEY = 'ledger_key'
 LEG_SOURCE_MISSING = 'missing'
 
-# A ledger transaction that still holds (or may still hold) value for its enrollment.
+# A ledger transaction that still holds (or may still hold) value for its enrollment. The reversal clause is the
+# query form of ``is_transaction_reversed()``: keep the two in step.
 LIVE_TRANSACTION = (
     Q(state__in=[TransactionStateChoices.CREATED, TransactionStateChoices.PENDING])
     | (
@@ -71,8 +73,7 @@ class LegEvidence:
 
     @property
     def is_reversed(self):
-        reversal = getattr(self.transaction, 'reversal', None) if self.transaction else None
-        return bool(reversal and reversal.state == TransactionStateChoices.COMMITTED)
+        return is_transaction_reversed(self.transaction)
 
     def __str__(self):
         if not self.transaction:

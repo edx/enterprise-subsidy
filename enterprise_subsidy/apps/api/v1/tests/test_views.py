@@ -28,6 +28,7 @@ from enterprise_subsidy.apps.api_client.enterprise_catalog import EnterpriseCata
 from enterprise_subsidy.apps.subsidy.constants import SYSTEM_ENTERPRISE_ADMIN_ROLE, SYSTEM_ENTERPRISE_LEARNER_ROLE
 from enterprise_subsidy.apps.subsidy.models import RevenueCategoryChoices, Subsidy
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
+from enterprise_subsidy.apps.transaction.tests.factories import SplitEnrollmentLegFactory
 from test_utils.utils import MockResponse
 
 SERIALIZED_DATE_PATTERN = '%Y-%m-%dT%H:%M:%S.%fZ'
@@ -1936,3 +1937,21 @@ class ContentMetadataViewSetTests(APITestBase):
                     'skip_customer_fetch': True,
                 },
             )
+
+
+class TransactionDetailSplitFundingTests(APITestMixin):
+    """
+    The learner-readable /api/v1/transactions/<uuid>/ never includes ``split_funding``, even for a leg of a split
+    (ENT-12419 acceptance criterion). This checks the view's serializer choice, which a serializer test can't.
+    """
+    def test_detail_of_a_split_leg_has_no_split_funding(self):
+        self.set_up_learner()
+        subsidy = SubsidyFactory(enterprise_customer_uuid=self.enterprise_uuid)
+        leg = SplitEnrollmentLegFactory(
+            transaction__ledger=subsidy.ledger, transaction__lms_user_id=STATIC_LMS_USER_ID,
+        )
+
+        response = self.client.get(reverse('api:v1:transaction-detail', kwargs={'uuid': str(leg.transaction.uuid)}))
+
+        assert response.status_code == status.HTTP_200_OK
+        assert 'split_funding' not in response.json()

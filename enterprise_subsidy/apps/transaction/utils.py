@@ -7,8 +7,21 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from django.db.models import Q
+from openedx_ledger.models import TransactionStateChoices
 
 logger = logging.getLogger(__name__)
+
+
+def is_transaction_reversed(transaction):
+    """
+    Return whether ``transaction`` has been refunded: it has a reversal, and that reversal is committed.
+
+    The one rule for "reversed" outside the database: the spend CSV's "Refunded" status, split reconciliation and the
+    admin API's ``split_funding`` all use it. Pass a transaction loaded with ``select_related('reversal')`` to avoid a
+    query. ``None`` (no transaction) is not reversed.
+    """
+    reversal = getattr(transaction, 'reversal', None)
+    return bool(reversal and reversal.state == TransactionStateChoices.COMMITTED)
 
 
 def generate_transaction_reversal_idempotency_key(
