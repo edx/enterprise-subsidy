@@ -21,7 +21,8 @@ assert the ordered boundary calls (events, GEAG, enroll), each with the transact
 moment.
 
 1. **Happy path:** created event → saved as `pending` → (Exec Ed only: GEAG fulfillment) → one enroll call → saved as
-   `committed` with the enrollment's fulfillment uuid → committed event. Balance drops by the price.
+   `committed` with the enrollment's fulfillment uuid → committed event. Balance drops by the price. The transaction
+   keeps the caller's idempotency key.
 2. **Enroll error:** any error from enroll (4xx, 5xx, connection error) fails the transaction, cancels a GEAG
    fulfillment and re-raises. A GEAG error fails the transaction without calling enroll.
 3. **Commit error after a successful enroll:** the transaction is still failed and nothing unenrolls the learner,
@@ -31,7 +32,8 @@ moment.
    is returned with `created=False`, whatever the idempotency key or policy. No price lookup, enroll or events. A
    failed or reversed prior transaction does not short-circuit.
 5. **Price check (`is_redeemable()`):** a balance equal to the price is enough. A requested price within the bounds
-   replaces the catalog price, and a requested price of `0` is ignored. Insufficient balance or no price returns
+   replaces the catalog price, and a requested price of `0` is ignored. Content the catalog has no price for is priced
+   at 0 and redeemed free. Insufficient balance (or a `None` price, which the catalog API never returns) gives
    `(None, False)`, and an out-of-bounds requested price raises `PriceValidationError`. Nothing is written either way.
 
 ## Gotchas
@@ -43,4 +45,7 @@ moment.
 - **Retries without an idempotency key reuse the same row.** With no caller key, `_create_redemption()` derives the
   key from the ledger, price, learner, content and policy only. A retry after a failure gets the failed row back
   from `get_or_create()` and moves it through `pending` to `committed`. enterprise-access avoids this by sending a key
-  that changes after each failed or reversed redemption.
+  that changes after each failed or reversed redemption, which is why the happy path pins the caller's key.
+- **A redeem without a key after a reversal re-commits the reversed row** (a known bug, deliberately not pinned): the
+  learner is enrolled again and the balance doesn't change. Only callers that send no key can reach it.
+  `POST /api/v1/transactions/` drops any key it is sent, and the v2 create endpoint makes it optional.

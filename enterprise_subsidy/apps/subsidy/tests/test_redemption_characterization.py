@@ -180,18 +180,24 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
 
     # Path 1: create -> pending -> (GEAG) -> enroll -> commit.
 
-    @ddt.data(False, True)
+    @ddt.data(
+        # An OCM course: no GEAG fulfillment.
+        {'is_exec_ed': False},
+        # An Exec Ed course: fulfilled in GEAG before enrolling.
+        {'is_exec_ed': True},
+    )
+    @ddt.unpack
     def test_happy_path_creates_pending_enrolls_once_then_commits(self, is_exec_ed):
         """
-        The transaction is created, saved as pending, (fulfilled in GEAG for Exec Ed,) enrolled once and committed
-        with the enrollment's fulfillment uuid. The subsidy is charged the content price.
+        The transaction is created with the caller's idempotency key, saved as pending, (fulfilled in GEAG for Exec
+        Ed,) enrolled once and committed with the enrollment's fulfillment uuid. The subsidy is charged the price.
         """
         metadata = None
         if is_exec_ed:
             self._use_exec_ed_content()
             metadata = GEAG_METADATA
 
-        transaction, created = self._redeem(metadata=metadata)
+        transaction, created = self._redeem(metadata=metadata, idempotency_key='caller-idempotency-key')
 
         self.assertTrue(created)
         self.assert_outcome(
@@ -206,6 +212,9 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
         self.assertEqual(self.calls, expected_calls)
 
         transaction.refresh_from_db()
+        # enterprise-access sends a new key after a failed or reversed redemption, so the caller's key must be used:
+        # a generated one would make a redeem after a reversal re-commit the reversed row.
+        self.assertEqual(transaction.idempotency_key, 'caller-idempotency-key')
         self.assertEqual(transaction.quantity, -PRICE)
         self.assertEqual(transaction.fulfillment_identifier, FULFILLMENT_UUID)
         self.assertEqual(transaction.lms_user_email, LMS_USER_EMAIL)
@@ -221,9 +230,13 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
     # Path 2: enroll error -> transaction failed.
 
     @ddt.data(
+        # The LMS rejects the enrollment (4xx).
         {'is_exec_ed': False, 'error': HTTPError(response=MockResponse(None, status.HTTP_422_UNPROCESSABLE_ENTITY))},
+        # The LMS fails (5xx).
         {'is_exec_ed': False, 'error': HTTPError(response=MockResponse(None, status.HTTP_500_INTERNAL_SERVER_ERROR))},
+        # The LMS can't be reached, as on a timeout.
         {'is_exec_ed': False, 'error': RequestsConnectionError('LMS unreachable')},
+        # Exec Ed: the GEAG fulfillment made before enrolling is cancelled.
         {'is_exec_ed': True, 'error': HTTPError(response=MockResponse(None, status.HTTP_500_INTERNAL_SERVER_ERROR))},
     )
     @ddt.unpack
@@ -302,7 +315,13 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
 
     # Path 3: commit error after a successful enroll.
 
-    @ddt.data('commit_write', 'committed_event')
+    @ddt.data(
+        # Saving the committed state fails.
+        {'failure_point': 'commit_write'},
+        # The committed state is saved, then publishing the committed event fails.
+        {'failure_point': 'committed_event'},
+    )
+    @ddt.unpack
     def test_commit_error_after_enroll_fails_transaction_and_learner_stays_enrolled(self, failure_point):
         """
         If anything raises after the LMS enrolled the learner, the transaction is still failed. Nothing unenrolls the
@@ -357,12 +376,15 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
     # Path 4: duplicate committed redemption short-circuit.
 
     @ddt.data(
-        {},
-        {'idempotency_key': 'a-different-idempotency-key'},
-        {'use_other_policy': True},
+        # The same request again.
+        {'idempotency_key': None, 'use_other_policy': False},
+        # The same learner and content, with a different idempotency key.
+        {'idempotency_key': 'a-different-idempotency-key', 'use_other_policy': False},
+        # The same learner and content, through a different subsidy access policy.
+        {'idempotency_key': None, 'use_other_policy': True},
     )
     @ddt.unpack
-    def test_duplicate_committed_redemption_short_circuits(self, use_other_policy=False, **redeem_kwargs):
+    def test_duplicate_committed_redemption_short_circuits(self, idempotency_key, use_other_policy):
         """
         A committed, unreversed transaction for the same learner and content in this subsidy is returned as-is with
         created=False. Price, enrollment and the ledger are not touched, whatever the idempotency key or policy.
@@ -372,7 +394,7 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
         if use_other_policy:
             self.policy_uuid = str(uuid4())
 
-        transaction, created = self._redeem(**redeem_kwargs)
+        transaction, created = self._redeem(idempotency_key=idempotency_key)
 
         self.assertFalse(created)
         self.assertEqual(transaction.uuid, first_transaction.uuid)
@@ -384,7 +406,13 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.mock_get_course_price.call_count, 1)
 
-    @ddt.data('failed', 'reversed')
+    @ddt.data(
+        # The prior redemption failed.
+        {'prior_outcome': 'failed'},
+        # The prior redemption was committed, then reversed (refunded).
+        {'prior_outcome': 'reversed'},
+    )
+    @ddt.unpack
     def test_prior_failed_or_reversed_redemption_does_not_short_circuit(self, prior_outcome):
         """
         Only a committed, unreversed transaction short-circuits. After a failed or reversed redemption (with its own
@@ -417,15 +445,20 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
     # Path 5: is_redeemable() price check.
 
     @ddt.data(
+        # A balance equal to the price is enough.
         {'price': STARTING_BALANCE, 'requested_price_cents': None, 'expected_quantity': -STARTING_BALANCE},
+        # A requested price within the allowed bounds replaces the catalog price.
         {'price': PRICE, 'requested_price_cents': 9000, 'expected_quantity': -9000},
+        # A requested price of 0 is ignored: the catalog price is charged.
         {'price': PRICE, 'requested_price_cents': 0, 'expected_quantity': -PRICE},
+        # Content the catalog has no price for is priced at 0 (DEFAULT_CONTENT_PRICE) and redeemed free.
+        {'price': 0, 'requested_price_cents': None, 'expected_quantity': 0},
     )
     @ddt.unpack
     def test_price_check_passes(self, price, requested_price_cents, expected_quantity):
         """
-        Redemption goes ahead when the balance covers the price (equal is enough). A requested price within the
-        allowed bounds replaces the catalog price; a requested price of 0 is ignored.
+        Redemption goes ahead when the balance covers the price (equal is enough), even a price of 0. A requested
+        price within the allowed bounds replaces the catalog price; a requested price of 0 is ignored.
         """
         self.mock_get_course_price.return_value = price
 
@@ -440,15 +473,19 @@ class SingleBudgetRedemptionCharacterizationTests(TestCase):
         )
 
     @ddt.data(
+        # The balance is 1 cent short of the price.
         {'price': STARTING_BALANCE + 1, 'requested_price_cents': None, 'expected_error': None},
+        # The price is None. The catalog API never returns None (it prices missing prices at 0); this pins the guard.
         {'price': None, 'requested_price_cents': None, 'expected_error': None},
+        # A requested price below the allowed bounds (80% of the catalog price).
         {'price': PRICE, 'requested_price_cents': 5000, 'expected_error': PriceValidationError},
+        # A requested price above the allowed bounds (120% of the catalog price).
         {'price': PRICE, 'requested_price_cents': 12001, 'expected_error': PriceValidationError},
     )
     @ddt.unpack
     def test_price_check_fails_without_writing(self, price, requested_price_cents, expected_error):
         """
-        When the balance can't cover the price, or there is no price, redeem() returns (None, False). A requested
+        When the balance can't cover the price, or the price is None, redeem() returns (None, False). A requested
         price outside the allowed bounds raises PriceValidationError. Either way nothing is written or enrolled.
         """
         self.mock_get_course_price.return_value = price
