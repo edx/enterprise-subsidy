@@ -28,6 +28,7 @@ from enterprise_subsidy.apps.api_client.enterprise_catalog import EnterpriseCata
 from enterprise_subsidy.apps.subsidy.constants import SYSTEM_ENTERPRISE_ADMIN_ROLE, SYSTEM_ENTERPRISE_LEARNER_ROLE
 from enterprise_subsidy.apps.subsidy.models import RevenueCategoryChoices, Subsidy
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
+from enterprise_subsidy.apps.transaction.tests.factories import SplitEnrollmentLegFactory
 from test_utils.utils import MockResponse
 
 SERIALIZED_DATE_PATTERN = '%Y-%m-%dT%H:%M:%S.%fZ'
@@ -1158,7 +1159,11 @@ class TransactionViewSetTests(APITestBase):
     def test_retrieve_access(self, role, request_pk, expected_response_status, expected_response_uuid):
         """
         Test retrieve Transactions permissions.
+
+        subsidy_1_transaction_1 is a leg of a split, yet this learner-readable endpoint never returns split_funding
+        (ENT-12419): only the v2 admin list does, on request.
         """
+        SplitEnrollmentLegFactory(transaction=self.subsidy_1_transaction_1)
         if role == "admin":
             self.set_up_admin()
         elif role == "learner":
@@ -1170,6 +1175,7 @@ class TransactionViewSetTests(APITestBase):
         assert response.status_code == expected_response_status
         if response.status_code < 300:
             assert response.json()["uuid"] == expected_response_uuid
+            assert "split_funding" not in response.json()
 
     def test_retrieve_invalid_uuid(self):
         """

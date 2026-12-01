@@ -7,9 +7,14 @@ from zoneinfo import ZoneInfo
 import ddt
 from django.test import TestCase
 from opaque_keys.edx.locator import CourseLocator
-from openedx_ledger.test_utils.factories import LedgerFactory, TransactionFactory
+from openedx_ledger.models import TransactionStateChoices
+from openedx_ledger.test_utils.factories import LedgerFactory, ReversalFactory, TransactionFactory
 
-from enterprise_subsidy.apps.transaction.utils import reserved_metadata_keys, unenrollment_can_be_refunded
+from enterprise_subsidy.apps.transaction.utils import (
+    is_transaction_reversed,
+    reserved_metadata_keys,
+    unenrollment_can_be_refunded
+)
 
 
 @ddt.ddt
@@ -142,6 +147,25 @@ class TransactionUtilsTestCase(TestCase):
             test_enterprise_course_enrollment,
             transaction,
         ) == expected_refundable
+
+    @ddt.data(
+        (None, False),
+        (TransactionStateChoices.COMMITTED, True),
+        (TransactionStateChoices.PENDING, False),
+        (TransactionStateChoices.FAILED, False),
+    )
+    @ddt.unpack
+    def test_is_transaction_reversed(self, reversal_state, expected):
+        """
+        Only a committed reversal counts, and no transaction at all is not reversed.
+        """
+        transaction = TransactionFactory(ledger=LedgerFactory(), quantity=-100)
+        if reversal_state:
+            ReversalFactory(transaction=transaction, state=reversal_state, quantity=100)
+            transaction.refresh_from_db()
+
+        assert is_transaction_reversed(transaction) is expected
+        assert is_transaction_reversed(None) is False
 
 
 class ReservedMetadataKeysTestCase(TestCase):

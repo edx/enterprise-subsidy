@@ -11,6 +11,7 @@ from unittest import mock
 import ddt
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from drf_spectacular.generators import SchemaGenerator
 from edx_rbac.utils import ALL_ACCESS_CONTEXT
 from openedx_ledger.models import LedgerLockAttemptFailed, Transaction, TransactionStateChoices, UnitChoices
 from openedx_ledger.test_utils.factories import AdjustmentFactory, DepositFactory, ReversalFactory, TransactionFactory
@@ -19,7 +20,7 @@ from rest_framework import status
 from rest_framework.reverse import reverse
 
 from enterprise_subsidy.apps.api.exceptions import ErrorCodes
-from enterprise_subsidy.apps.api.v1.serializers import TransactionCreationError
+from enterprise_subsidy.apps.api.v1.serializers import TransactionCreationError, TransactionSerializer
 from enterprise_subsidy.apps.api.v1.tests.mixins import STATIC_ENTERPRISE_UUID, STATIC_LMS_USER_ID, APITestMixin
 from enterprise_subsidy.apps.core.utils import localized_utcnow
 from enterprise_subsidy.apps.fulfillment.api import FulfillmentException
@@ -30,6 +31,9 @@ from enterprise_subsidy.apps.subsidy.constants import (
 )
 from enterprise_subsidy.apps.subsidy.models import ContentNotFoundForCustomerException
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
+from enterprise_subsidy.apps.transaction.models import SplitEnrollmentStates
+from enterprise_subsidy.apps.transaction.reconciliation import split_leg_idempotency_key
+from enterprise_subsidy.apps.transaction.tests.factories import SplitEnrollmentLegFactory, SplitEnrollmentRecordFactory
 
 SERIALIZED_DATE_PATTERN = '%Y-%m-%dT%H:%M:%S.%fZ'
 
@@ -992,6 +996,8 @@ class TransactionAdminCreateViewTests(APITestBase):
         assert response_data["state"] == TransactionStateChoices.COMMITTED
         expected_quantity = -1 * (requested_price_cents if use_requested_price else canonical_price_cents)
         assert response_data["quantity"] == expected_quantity
+        # Only the admin list (GET) adds split_funding; the create response keeps the base shape.
+        assert 'split_funding' not in response_data
 
 
 @ddt.ddt
@@ -1267,3 +1273,363 @@ class TransactionAdminExportViewTests(APITestMixin):
             ReversalFactory(transaction=reversed_spend, state=TransactionStateChoices.COMMITTED, quantity=1000)
 
         assert count_queries() == queries_for_one_row
+
+
+@ddt.ddt
+class TransactionAdminListSplitFundingTests(APITestMixin):
+    """
+    Tests for ``split_funding`` on the admin transaction list (ENT-12419, spec KD-13 / REQ-008).
+    """
+    def setUp(self):
+        super().setUp()
+        self.primary_subsidy = SubsidyFactory(enterprise_customer_uuid=self.enterprise_uuid, starting_balance=100000)
+        self.secondary_subsidy = SubsidyFactory(enterprise_customer_uuid=self.enterprise_uuid, starting_balance=100000)
+        self.primary_policy_uuid = uuid.uuid4()
+        self.secondary_policy_uuid = uuid.uuid4()
+
+    def _create_spend(self, ledger, quantity, policy_uuid, **kwargs):
+        return TransactionFactory(
+            state=TransactionStateChoices.COMMITTED,
+            ledger=ledger,
+            quantity=quantity,
+            subsidy_access_policy_uuid=policy_uuid,
+            lms_user_id=STATIC_LMS_USER_ID,
+            **kwargs,
+        )
+
+    def _create_split(
+        self,
+        state=SplitEnrollmentStates.COMMITTED,
+        leg_quantities=(-3000, -2000),
+        reversed_legs=(),
+        leg_orders=(2, 1),
+    ):
+        """
+        Create a split record whose leg 1 draws from the primary subsidy and leg 2 from the secondary one.  Legs are
+        written in ``leg_orders`` order, leg 2 first by default, so the response's leg order can't be an accident of
+        insertion order.  Leave a leg out of ``leg_orders`` for an incomplete split: the record's total still covers
+        every planned leg.
+
+        Returns (record, {leg_order: transaction}).
+        """
+        content_key = f'course-v1:edX+split+{uuid.uuid4().hex[:8]}'
+        record = SplitEnrollmentRecordFactory(
+            enterprise_customer_uuid=self.enterprise_uuid,
+            lms_user_id=STATIC_LMS_USER_ID,
+            content_key=content_key,
+            state=state,
+            total_quantity=sum(leg_quantities),
+        )
+        sources = {
+            1: (self.primary_subsidy.ledger, self.primary_policy_uuid),
+            2: (self.secondary_subsidy.ledger, self.secondary_policy_uuid),
+        }
+        transactions = {}
+        for leg_order in leg_orders:
+            ledger, policy_uuid = sources[leg_order]
+            transactions[leg_order] = self._create_spend(
+                ledger,
+                leg_quantities[leg_order - 1],
+                policy_uuid,
+                content_key=content_key,
+                idempotency_key=split_leg_idempotency_key(record.uuid, leg_order),
+            )
+            SplitEnrollmentLegFactory(split_record=record, leg_order=leg_order, transaction=transactions[leg_order])
+        for leg_order in reversed_legs:
+            ReversalFactory(
+                transaction=transactions[leg_order],
+                state=TransactionStateChoices.COMMITTED,
+                quantity=-transactions[leg_order].quantity,
+            )
+        return record, transactions
+
+    def _expected_split_funding(self, record, transactions, reversed_flags=(False, False)):
+        subsidies = {1: self.primary_subsidy, 2: self.secondary_subsidy}
+        policies = {1: self.primary_policy_uuid, 2: self.secondary_policy_uuid}
+        return {
+            'split_record_uuid': str(record.uuid),
+            'state': record.state,
+            'total_quantity': record.total_quantity,
+            'legs': [
+                {
+                    'leg_order': leg_order,
+                    'transaction_uuid': str(transactions[leg_order].uuid),
+                    'subsidy_uuid': str(subsidies[leg_order].uuid),
+                    'subsidy_access_policy_uuid': str(policies[leg_order]),
+                    'quantity': transactions[leg_order].quantity,
+                    'reversed': reversed_flags[leg_order - 1],
+                }
+                for leg_order in (1, 2)
+            ],
+        }
+
+    def _list(self, subsidy=None, include_split_funding='true', **params):
+        """
+        GET the admin list, opted in to split_funding unless ``include_split_funding`` is None.
+        """
+        url = reverse('api:v2:transaction-admin-list-create', args=[(subsidy or self.primary_subsidy).uuid])
+        if include_split_funding is not None:
+            params['include_split_funding'] = include_split_funding
+        response = self.client.get(url, {'page_size': 100, **params})
+        assert response.status_code == status.HTTP_200_OK
+        return response
+
+    def _rows_by_uuid(self, subsidy=None, **params):
+        return {row['uuid']: row for row in self._list(subsidy, **params).json()['results']}
+
+    @ddt.data('admin', 'operator')
+    def test_split_and_single_budget_rows(self, role):
+        """
+        A split leg's row carries the whole split; single-budget rows (spend and the initial deposit) carry an
+        explicit null.
+        """
+        getattr(self, f'set_up_{role}')()
+        record, transactions = self._create_split()
+        single_spend = self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+        initial_deposit = self.primary_subsidy.ledger.transactions.order_by('created').first()
+
+        rows = self._rows_by_uuid()
+
+        assert set(rows) == {str(transactions[1].uuid), str(single_spend.uuid), str(initial_deposit.uuid)}
+        assert rows[str(transactions[1].uuid)]['split_funding'] == self._expected_split_funding(record, transactions)
+        for single_budget_uuid in (single_spend.uuid, initial_deposit.uuid):
+            row = rows[str(single_budget_uuid)]
+            assert 'split_funding' in row
+            assert row['split_funding'] is None
+        # The existing fields are still there, unchanged.
+        split_row = rows[str(transactions[1].uuid)]
+        assert split_row['quantity'] == -3000
+        assert split_row['subsidy_access_policy_uuid'] == str(self.primary_policy_uuid)
+        assert split_row['reversal'] is None
+
+    def test_either_leg_resolves_to_the_same_split(self):
+        """
+        Each subsidy lists only its own leg, and both rows describe the same parent split and siblings.
+        """
+        self.set_up_admin()
+        record, transactions = self._create_split(state=SplitEnrollmentStates.PENDING, leg_quantities=(-7001, -2999))
+
+        primary_rows = self._rows_by_uuid(self.primary_subsidy)
+        secondary_rows = self._rows_by_uuid(self.secondary_subsidy)
+
+        assert str(transactions[2].uuid) not in primary_rows
+        assert str(transactions[1].uuid) not in secondary_rows
+        leg_1_split = primary_rows[str(transactions[1].uuid)]['split_funding']
+        leg_2_split = secondary_rows[str(transactions[2].uuid)]['split_funding']
+        assert leg_1_split == leg_2_split == self._expected_split_funding(record, transactions)
+        assert leg_1_split['state'] == SplitEnrollmentStates.PENDING
+        # Negative integer cents, as stored: not converted to positive amounts or dollars.
+        assert leg_1_split['total_quantity'] == -10000
+        assert [leg['quantity'] for leg in leg_1_split['legs']] == [-7001, -2999]
+        assert all(isinstance(leg['quantity'], int) for leg in leg_1_split['legs'])
+
+    @ddt.data(
+        (SplitEnrollmentStates.COMMITTED, (), (False, False)),
+        (SplitEnrollmentStates.REVERSING, (1,), (True, False)),
+        (SplitEnrollmentStates.REVERSING, (2,), (False, True)),
+        (SplitEnrollmentStates.REVERSED, (1, 2), (True, True)),
+        # The flags come from each leg's own reversal, never from the record's state.
+        (SplitEnrollmentStates.REVERSED, (2,), (False, True)),
+        (SplitEnrollmentStates.COMMITTED, (1,), (True, False)),
+    )
+    @ddt.unpack
+    def test_reversed_flag_per_leg(self, record_state, reversed_legs, expected_flags):
+        self.set_up_admin()
+        record, transactions = self._create_split(state=record_state, reversed_legs=reversed_legs)
+
+        for leg_order, subsidy in ((1, self.primary_subsidy), (2, self.secondary_subsidy)):
+            split_funding = self._rows_by_uuid(subsidy)[str(transactions[leg_order].uuid)]['split_funding']
+            assert split_funding == self._expected_split_funding(record, transactions, expected_flags)
+
+    def test_filters_pagination_and_aggregates_unchanged(self):
+        """
+        The split joins don't change filtering, paging or the aggregate total.
+        """
+        self.set_up_admin()
+        _, transactions = self._create_split()
+        single_spend = self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+
+        response = self._list(
+            state=TransactionStateChoices.COMMITTED,
+            lms_user_id=STATIC_LMS_USER_ID,
+            include_aggregates='true',
+            page_size=1,
+            ordering='quantity',
+        )
+
+        data = response.json()
+        assert data['count'] == 2
+        assert data['num_pages'] == 2
+        assert [row['uuid'] for row in data['results']] == [str(transactions[1].uuid)]
+        assert data['aggregates']['total_quantity'] == transactions[1].quantity + single_spend.quantity
+
+    @ddt.data(
+        (None, False),
+        ('true', True),
+        ('TRUE', True),
+        ('false', False),
+        ('', False),
+        ('1', False),
+        # enterprise-access's can-redeem: an operator lists one learner's transactions (2u-enterprise-subsidy-client's
+        # list_subsidy_transactions()) and returns them to the learner as-is, so it must get no split_funding and make
+        # no split queries, even when the learner has a split (KD-14, REQ-009).
+        (None, False, 'operator', {
+            'state': [
+                TransactionStateChoices.COMMITTED, TransactionStateChoices.PENDING, TransactionStateChoices.CREATED,
+            ],
+            'lms_user_id': STATIC_LMS_USER_ID,
+        }),
+    )
+    @ddt.unpack
+    def test_split_funding_is_opt_in(self, include_split_funding, expect_split_funding, role='admin', params=None):
+        """
+        Only ``?include_split_funding=true`` adds split_funding and queries the split tables; otherwise every row has
+        exactly the base fields.
+        """
+        getattr(self, f'set_up_{role}')()
+        _, transactions = self._create_split()
+
+        with CaptureQueriesContext(connection) as queries:
+            rows = self._list(include_split_funding=include_split_funding, **(params or {})).json()['results']
+
+        assert str(transactions[1].uuid) in [row['uuid'] for row in rows]
+        for row in rows:
+            if expect_split_funding:
+                assert list(row) == TransactionSerializer.Meta.fields + ['split_funding']
+            else:
+                assert list(row) == TransactionSerializer.Meta.fields
+        split_queries = [query for query in queries.captured_queries if 'transaction_splitenrollment' in query['sql']]
+        assert bool(split_queries) == expect_split_funding
+
+    def _assert_matches_schema(self, data, schema, components):
+        """
+        Assert ``data`` has every property ``schema`` requires and no undocumented ones, recursing through ``$ref``
+        components into nested objects (split_funding and its legs).
+        """
+        assert set(schema.get('required', [])) <= set(data) <= set(schema['properties']), sorted(data)
+        for name, value in data.items():
+            prop = schema['properties'][name]
+            ref = prop.get('$ref') or next((s['$ref'] for s in prop.get('allOf', []) if '$ref' in s), None)
+            ref = ref or prop.get('items', {}).get('$ref')
+            nested = components.get(ref.split('/')[-1], {}) if ref else {}
+            if 'properties' in nested and value is not None:
+                for item in value if isinstance(value, list) else [value]:
+                    self._assert_matches_schema(item, nested, components)
+
+    def test_responses_match_the_documented_schema(self):
+        """
+        The admin list's OpenAPI schema matches both default and opted-in responses.  split_funding must be optional
+        and nullable there, because default rows omit it, and drf-spectacular marks read-only fields as required.
+        """
+        schema = SchemaGenerator().get_schema(request=None, public=True)
+        components = schema['components']['schemas']
+        operation = schema['paths']['/api/v2/subsidies/{subsidy_uuid}/admin/transactions/']['get']
+        page_ref = operation['responses']['200']['content']['application/json']['schema']['$ref']
+        row_ref = components[page_ref.split('/')[-1]]['properties']['results']['items']['$ref']
+        row_schema = components[row_ref.split('/')[-1]]
+        assert 'split_funding' not in row_schema['required']
+        assert row_schema['properties']['split_funding']['nullable'] is True
+
+        self.set_up_admin()
+        self._create_split(reversed_legs=(2,))
+        self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+        default_rows = self._list(include_split_funding=None).json()['results']
+        opted_in_rows = self._list().json()['results']
+
+        assert any(row['split_funding'] for row in opted_in_rows)  # so a populated split_funding is checked too
+        for row in default_rows + opted_in_rows:
+            self._assert_matches_schema(row, row_schema, components)
+
+    def test_learner_list_has_no_split_funding(self):
+        """
+        The learner-scoped v2 list shares the base view mixin but must keep the base serializer.
+        """
+        self.set_up_learner()
+        _, transactions = self._create_split()
+
+        url = reverse('api:v2:transaction-user-list', args=[self.primary_subsidy.uuid])
+        response = self.client.get(url)
+
+        assert response.status_code == status.HTTP_200_OK
+        rows = response.json()['results']
+        assert [row['uuid'] for row in rows] == [str(transactions[1].uuid)]
+        assert 'split_funding' not in rows[0]
+
+    def test_incomplete_split_shows_its_existing_legs_and_the_record_total(self):
+        """
+        A pending split may have fewer legs than planned: legs lists only the legs that exist, and total_quantity is the
+        record's planned total, so it needn't equal the sum of the legs.
+        """
+        self.set_up_admin()
+        record, transactions = self._create_split(
+            state=SplitEnrollmentStates.PENDING, leg_quantities=(-3000, -2000), leg_orders=(1,),
+        )
+
+        split_funding = self._rows_by_uuid()[str(transactions[1].uuid)]['split_funding']
+
+        assert split_funding == {
+            'split_record_uuid': str(record.uuid),
+            'state': SplitEnrollmentStates.PENDING,
+            'total_quantity': -5000,
+            'legs': [{
+                'leg_order': 1,
+                'transaction_uuid': str(transactions[1].uuid),
+                'subsidy_uuid': str(self.primary_subsidy.uuid),
+                'subsidy_access_policy_uuid': str(self.primary_policy_uuid),
+                'quantity': -3000,
+                'reversed': False,
+            }],
+        }
+        assert sum(leg['quantity'] for leg in split_funding['legs']) != split_funding['total_quantity']
+
+    def test_query_count_does_not_grow_with_rows(self):
+        """
+        Guards against N+1 queries in split_funding: the same query count for a page with one split record as for a
+        page with many distinct split records, single-budget rows and reversed legs. (The serializer tests pin the
+        split cost itself at a fixed number of queries.)
+        """
+        self.set_up_admin()
+        self._create_split()
+        self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+        self._list()  # The first JWT-authenticated request also updates the user record; exclude that.
+
+        with CaptureQueriesContext(connection) as small_page_queries:
+            small_rows = self._list().json()['results']
+
+        for i in range(6):
+            self._create_split(
+                state=SplitEnrollmentStates.REVERSING if i % 2 else SplitEnrollmentStates.COMMITTED,
+                reversed_legs=(2,) if i % 2 else (),
+            )
+            self._create_spend(self.primary_subsidy.ledger, -100 * (i + 1), self.primary_policy_uuid)
+
+        with CaptureQueriesContext(connection) as large_page_queries:
+            large_rows = self._list().json()['results']
+
+        assert len(large_page_queries) == len(small_page_queries)
+        assert len(small_rows) == 3  # deposit, one split leg, one single spend
+        assert len(large_rows) == 15
+        split_rows = [row for row in large_rows if row['split_funding']]
+        assert len(split_rows) == 7
+        assert len({row['split_funding']['split_record_uuid'] for row in split_rows}) == 7
+        assert all(len(row['split_funding']['legs']) == 2 for row in split_rows)
+
+    def test_learner_list_query_count_unaffected_by_splits(self):
+        """
+        The learner list doesn't serialize split_funding, so split rows add no queries to it either.
+        """
+        self.set_up_learner()
+        url = reverse('api:v2:transaction-user-list', args=[self.primary_subsidy.uuid])
+        self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+        self.client.get(url)  # Exclude the first request's user update.
+
+        with CaptureQueriesContext(connection) as without_splits:
+            self.client.get(url)
+        for _ in range(3):
+            self._create_split()
+        with CaptureQueriesContext(connection) as with_splits:
+            response = self.client.get(url)
+
+        assert len(response.json()['results']) == 4
+        assert len(with_splits) == len(without_splits)
+        assert not any('transaction_splitenrollment' in query['sql'] for query in with_splits.captured_queries)
