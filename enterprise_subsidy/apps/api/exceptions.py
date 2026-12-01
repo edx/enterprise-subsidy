@@ -19,6 +19,12 @@ class ErrorCodes:
     FULFILLMENT_ERROR = 'fulfillment_error'
     DEPOSIT_ON_EXPIRED_SUBSIDY_ERROR = 'deposit_on_expired_subsidy'
     DEPOSIT_IDEMPOTENCY_CONFLICT = 'deposit_idempotency_conflict'
+    # Split redemption (POST /api/v2/split-redemptions/). See docs/references/split_redemptions.md.
+    INVALID_SPLIT_REQUEST = 'invalid_split_request'
+    SPLIT_NOT_SUPPORTED_FOR_CONTENT = 'split_not_supported_for_content'
+    SPLIT_PRICE_MISMATCH = 'split_price_mismatch'
+    SPLIT_LEG_BALANCE_EXCEEDED = 'split_leg_balance_exceeded'
+    REDEMPTION_IN_PROGRESS = 'redemption_in_progress'
 
 
 class SubsidyAPIException(APIException):
@@ -60,3 +66,26 @@ class DepositCreationAPIException(SubsidyAPIException):
     status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
     default_detail = 'Error creating deposit.'
     default_code = ErrorCodes.DEPOSIT_CREATION_ERROR
+
+
+class SplitRedemptionAPIException(SubsidyAPIException):
+    """
+    Raised when a split redemption is rejected. Defaults to 422 ``invalid_split_request``: a malformed request, which
+    the caller should not retry.
+    """
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    default_detail = 'Invalid split redemption request.'
+    default_code = ErrorCodes.INVALID_SPLIT_REQUEST
+
+
+class SplitPriceMismatchAPIException(SplitRedemptionAPIException):
+    """
+    Raised when a split's legs don't sum to the content's canonical price. The body carries ``canonical_price_cents``,
+    an integer, so the caller can re-plan once with it.
+    """
+    default_code = ErrorCodes.SPLIT_PRICE_MISMATCH
+
+    def __init__(self, canonical_price_cents, detail=None):
+        super().__init__(detail=detail)
+        # Set after __init__: APIException turns every value in a dict ``detail`` into a string.
+        self.detail['canonical_price_cents'] = canonical_price_cents
