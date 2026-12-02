@@ -18,7 +18,7 @@ asgiref==3.13.0
     #   django
     #   django-cors-headers
     #   social-auth-app-django
-astroid==4.3.4
+astroid==4.4.0
     # via
     #   -r requirements/test.txt
     #   pylint
@@ -44,7 +44,7 @@ billiard==4.3.2
     # via
     #   -r requirements/test.txt
     #   celery
-cachetools==8.0.2
+cachetools==8.0.5
     # via
     #   -r requirements/test.txt
     #   confluent-kafka
@@ -105,11 +105,11 @@ colorama==0.4.6
     #   tox
 confluent-kafka[avro,schema-registry]==2.16.2
     # via -r requirements/test.txt
-coverage[toml]==7.17.5
+coverage[toml]==7.18.0
     # via
     #   -r requirements/test.txt
     #   pytest-cov
-cryptography==50.0.2
+cryptography==51.0.0
     # via
     #   -r requirements/test.txt
     #   authlib
@@ -202,7 +202,7 @@ django-waffle==5.0.0
     #   edx-django-utils
     #   edx-drf-extensions
     #   edx-toggles
-djangoql==0.19.1
+djangoql==0.19.2
     # via
     #   -r requirements/test.txt
     #   openedx-ledger
@@ -217,7 +217,7 @@ dnspython==2.9.2
     # via
     #   -r requirements/test.txt
     #   pymongo
-docutils==0.23
+docutils==0.23.1
     # via readme-renderer
 drf-jwt==1.19.2
     # via
@@ -286,7 +286,7 @@ fastavro==1.13.1
     #   -r requirements/test.txt
     #   confluent-kafka
     #   openedx-events
-filelock==4.3.1
+filelock==4.3.2
     # via
     #   -r requirements/test.txt
     #   python-discovery
@@ -298,11 +298,11 @@ h11==0.16.0
     # via
     #   -r requirements/test.txt
     #   httpcore2
-httpcore2==2.16.2
+httpcore2==2.17.0
     # via
     #   -r requirements/test.txt
     #   httpx2
-httpx2==2.16.2
+httpx2==2.17.0
     # via
     #   -r requirements/test.txt
     #   confluent-kafka
@@ -422,7 +422,7 @@ packaging==26.4
     #   tox
     #   twine
     #   virtualenv
-platformdirs==4.14.8
+platformdirs==4.14.9
     # via
     #   -r requirements/test.txt
     #   pylint
@@ -468,7 +468,7 @@ pyjwt[crypto]==2.15.1
     #   edx-drf-extensions
     #   edx-rest-api-client
     #   social-auth-core
-pylint==4.1.4
+pylint==4.1.5
     # via
     #   -r requirements/test.txt
     #   edx-lint
@@ -490,7 +490,7 @@ pylint-plugin-utils==0.9.0
     #   pylint-django
 pymemcache==4.0.0
     # via -r requirements/test.txt
-pymongo==4.20.1
+pymongo==4.20.2
     # via
     #   -r requirements/test.txt
     #   edx-opaque-keys
@@ -515,7 +515,7 @@ python-dateutil==2.9.0.post0
     # via
     #   -r requirements/test.txt
     #   celery
-python-discovery==1.9.7
+python-discovery==1.9.9
     # via
     #   -r requirements/test.txt
     #   tox
@@ -601,7 +601,7 @@ six==1.17.0
     #   edx-lint
     #   edx-rbac
     #   python-dateutil
-snowballstemmer==3.1.1
+snowballstemmer==3.2.1
     # via pydocstyle
 social-auth-app-django==5.9.0
     # via
@@ -643,7 +643,7 @@ tomlkit==0.15.3
     #   -r requirements/test.txt
     #   edx-lint
     #   pylint
-tox==4.67.16
+tox==4.67.19
     # via -r requirements/test.txt
 truststore==0.10.5
     # via
@@ -684,7 +684,7 @@ vine==5.1.0
     #   amqp
     #   celery
     #   kombu
-virtualenv==21.15.13
+virtualenv==21.15.14
     # via
     #   -r requirements/test.txt
     #   tox
