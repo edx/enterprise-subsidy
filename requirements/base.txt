@@ -27,7 +27,7 @@ backoff==2.2.1
     # via -r requirements/base.in
 billiard==4.3.2
     # via celery
-cachetools==8.0.2
+cachetools==8.0.5
     # via confluent-kafka
 celery==5.7.0
     # via openedx-events
@@ -59,7 +59,7 @@ code-annotations==3.1.0
     # via edx-toggles
 confluent-kafka[avro,schema-registry]==2.16.2
     # via -r requirements/base.in
-cryptography==50.0.2
+cryptography==51.0.0
     # via
     #   authlib
     #   joserfc
@@ -132,7 +132,7 @@ django-waffle==5.0.0
     #   edx-django-utils
     #   edx-drf-extensions
     #   edx-toggles
-djangoql==0.19.1
+djangoql==0.19.2
     # via
     #   -r requirements/base.in
     #   openedx-ledger
@@ -199,9 +199,9 @@ getsmarter-api-clients==0.6.3
     # via -r requirements/base.in
 h11==0.16.0
     # via httpcore2
-httpcore2==2.16.2
+httpcore2==2.17.0
     # via httpx2
-httpx2==2.16.2
+httpx2==2.17.0
     # via confluent-kafka
 idna==3.20
     # via
@@ -270,7 +270,7 @@ pyjwt[crypto]==2.15.1
     #   social-auth-core
 pymemcache==4.0.0
     # via -r requirements/base.in
-pymongo==4.20.1
+pymongo==4.20.2
     # via edx-opaque-keys
 pynacl==1.6.2
     # via edx-django-utils
