@@ -3,6 +3,7 @@ Tests for the split redemption endpoint, ``POST /api/v2/split-redemptions/`` (EN
 when a request is rejected.
 """
 import uuid
+from datetime import timedelta
 from unittest import mock
 
 import ddt
@@ -10,9 +11,11 @@ from django.core.exceptions import PermissionDenied
 from django.db import connection
 from django.http import Http404
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from drf_spectacular.generators import SchemaGenerator
 from edx_rest_framework_extensions.auth.jwt.cookies import jwt_cookie_name
-from openedx_ledger.models import Ledger, Transaction
+from openedx_ledger.models import Ledger, Transaction, UnitChoices
+from requests.exceptions import HTTPError
 from rest_framework import status
 from rest_framework.reverse import reverse
 
@@ -20,10 +23,15 @@ from enterprise_subsidy.apps.api.exceptions import ErrorCodes
 from enterprise_subsidy.apps.api.v1.tests.mixins import STATIC_ENTERPRISE_UUID, APITestMixin
 from enterprise_subsidy.apps.api.v2.serializers.split_redemptions import SPLIT_REDEMPTION_RESPONSES
 from enterprise_subsidy.apps.api.v2.views.split_redemption import SplitRedemptionCreate
+from enterprise_subsidy.apps.content_metadata.constants import ProductSources
 from enterprise_subsidy.apps.subsidy.constants import ENTERPRISE_SUBSIDY_OPERATOR_ROLE, SYSTEM_ENTERPRISE_OPERATOR_ROLE
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentRecord
+from test_utils.utils import MockResponse
 
+CONTENT_METADATA_API = 'enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi'
+NOT_FOUND = HTTPError(response=MockResponse(None, status.HTTP_404_NOT_FOUND))
+PRICE = 10000
 LMS_USER_ID = 42
 CONTENT_KEY = 'course-v1:edX+Demo+2026'
 OTHER_CUSTOMER_UUID = str(uuid.uuid4())
@@ -52,6 +60,18 @@ class SplitRedemptionCreateTests(APITestMixin):
         self.url = reverse('api:v2:split-redemption-create')
         self.primary = SubsidyFactory(enterprise_customer_uuid=STATIC_ENTERPRISE_UUID)
         self.secondary = SubsidyFactory(enterprise_customer_uuid=STATIC_ENTERPRISE_UUID)
+        self.mock_get_course_price = self._patch('get_course_price', return_value=PRICE)
+        self.mock_get_product_source = self._patch('get_product_source', return_value=ProductSources.EDX.value)
+
+    def _patch(self, method, **kwargs):
+        patcher = mock.patch(f'{CONTENT_METADATA_API}.{method}', **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def _set_secondary_inactive(self):
+        self.secondary.active_datetime = timezone.now() - timedelta(days=10)
+        self.secondary.expiration_datetime = timezone.now() - timedelta(days=1)
+        self.secondary.save()
 
     def _body(self, change=None):
         """A valid request body for the two subsidies, with ``change`` applied to it if given."""
@@ -246,6 +266,123 @@ class SplitRedemptionCreateTests(APITestMixin):
         self.set_up_learner()
         response = self._post(self._body(lambda body: body.update(legs=[])))
         self._assert_error(response, status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.INVALID_SPLIT_REQUEST)
+
+    # Subsidies: units and activity.
+
+    @ddt.data(0, 1)
+    def test_non_usd_subsidy_is_invalid_split_request(self, leg_index):
+        self.set_up_operator()
+        seats_subsidy = SubsidyFactory(enterprise_customer_uuid=STATIC_ENTERPRISE_UUID, unit=UnitChoices.SEATS)
+        response = self._post(self._body(_leg(leg_index, subsidy_uuid=str(seats_subsidy.uuid))))
+        self._assert_error(
+            response, status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.INVALID_SPLIT_REQUEST,
+            detail_contains=f'Subsidy {seats_subsidy.uuid} is in seats',
+        )
+
+    @ddt.data((0, -10, -1), (1, -10, -1), (1, 1, 10))  # (leg, starts in days, ends in days): expired, not yet active
+    @ddt.unpack
+    def test_inactive_subsidy_is_inactive_subsidy_creation_error(self, leg_index, starts_in_days, ends_in_days):
+        self.set_up_operator()
+        inactive = SubsidyFactory(
+            enterprise_customer_uuid=STATIC_ENTERPRISE_UUID,
+            active_datetime=timezone.now() + timedelta(days=starts_in_days),
+            expiration_datetime=timezone.now() + timedelta(days=ends_in_days),
+        )
+        response = self._post(self._body(_leg(leg_index, subsidy_uuid=str(inactive.uuid))))
+        self._assert_error(
+            response, status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.INACTIVE_SUBSIDY_CREATION_ERROR,
+            detail_contains=str(inactive.uuid),
+        )
+
+    # Content (AC 4).
+
+    @ddt.data('mock_get_course_price', 'mock_get_product_source')
+    def test_content_outside_the_customers_catalog_is_content_not_found(self, catalog_call):
+        self.set_up_operator()
+        getattr(self, catalog_call).side_effect = NOT_FOUND
+        self._assert_error(
+            self._post(self._body()), status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.CONTENT_NOT_FOUND,
+            detail_contains=f'{CONTENT_KEY} is not in any catalog of this customer.',
+        )
+
+    def test_catalog_outage_is_not_mistaken_for_a_validation_error(self):
+        """A catalog error other than a 404 propagates (a 500): enterprise-access treats it as an unknown outcome."""
+        self.set_up_operator()
+        self.mock_get_product_source.side_effect = HTTPError(response=MockResponse(None, status.HTTP_502_BAD_GATEWAY))
+        with self.assertRaises(HTTPError):
+            self._post(self._body())
+
+    def test_exec_ed_content_is_split_not_supported_for_content(self):
+        self.set_up_operator()
+        self.mock_get_product_source.return_value = ProductSources.TWOU.value
+        self._assert_error(
+            self._post(self._body()), status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.SPLIT_NOT_SUPPORTED_FOR_CONTENT,
+            detail_contains=CONTENT_KEY,
+        )
+        self.mock_get_product_source.assert_called_once_with(uuid.UUID(STATIC_ENTERPRISE_UUID), CONTENT_KEY)
+
+    @ddt.data(0, 1)
+    def test_content_priced_below_two_cents_is_split_not_supported_for_content(self, price):
+        """
+        The catalog prices content it has no price for at 0, and two legs of at least 1 cent can't pay 0 or 1.
+        Re-planning can't help, so this is final rather than a price mismatch.
+        """
+        self.set_up_operator()
+        self.mock_get_course_price.return_value = price
+        self._assert_error(
+            self._post(self._body()), status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.SPLIT_NOT_SUPPORTED_FOR_CONTENT,
+            detail_contains=f'priced at {price} cents',
+        )
+
+    # Price (AC 3).
+
+    @ddt.data(((6000, 3999), 9999), ((6000, 4001), 10001), ((1, 1), 2))
+    @ddt.unpack
+    def test_legs_not_summing_to_the_price_is_split_price_mismatch(self, quantities, total):
+        self.set_up_operator()
+        body = self._body(lambda body: [leg.update(quantity=q) for leg, q in zip(body['legs'], quantities)])
+        response_body = self._assert_error(
+            self._post(body), status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCodes.SPLIT_PRICE_MISMATCH,
+            detail_contains=f'The legs sum to {total} cents, but the price of {CONTENT_KEY} is {PRICE} cents.',
+        )
+        assert response_body['canonical_price_cents'] == PRICE
+        self.mock_get_course_price.assert_called_once_with(uuid.UUID(STATIC_ENTERPRISE_UUID), CONTENT_KEY)
+
+    def test_content_priced_at_two_cents_can_be_split(self):
+        self.set_up_operator()
+        self.mock_get_course_price.return_value = 2
+        self._assert_validated(self._post(self._body(lambda body: [leg.update(quantity=1) for leg in body['legs']])))
+
+    # Order: errors not to retry come before errors that re-plan.
+
+    @ddt.data(
+        (ErrorCodes.INVALID_SPLIT_REQUEST, {'non_usd': True, 'inactive': True}),
+        (ErrorCodes.SPLIT_NOT_SUPPORTED_FOR_CONTENT, {'exec_ed': True, 'mismatch': True}),
+        (ErrorCodes.SPLIT_NOT_SUPPORTED_FOR_CONTENT, {'exec_ed': True, 'inactive': True}),
+        (ErrorCodes.SPLIT_NOT_SUPPORTED_FOR_CONTENT, {'unpriced': True, 'inactive': True}),
+        (ErrorCodes.CONTENT_NOT_FOUND, {'not_in_catalog': True, 'inactive': True}),
+        (ErrorCodes.INACTIVE_SUBSIDY_CREATION_ERROR, {'inactive': True, 'mismatch': True}),
+    )
+    @ddt.unpack
+    def test_errors_not_to_retry_come_before_errors_that_re_plan(self, code, problems):
+        """
+        enterprise-access re-plans once on inactive_subsidy_creation_error and split_price_mismatch. A request that
+        can never succeed must say so first, so it doesn't cost a re-plan.
+        """
+        self.set_up_operator()
+        if problems.get('non_usd'):
+            self.secondary.unit = UnitChoices.SEATS
+            self.secondary.save()
+        if problems.get('exec_ed'):
+            self.mock_get_product_source.return_value = ProductSources.TWOU.value
+        if problems.get('unpriced'):
+            self.mock_get_course_price.return_value = 0
+        if problems.get('not_in_catalog'):
+            self.mock_get_course_price.side_effect = NOT_FOUND
+        if problems.get('inactive'):
+            self._set_secondary_inactive()
+        response = self._post(self._body(_leg(0, quantity=1) if problems.get('mismatch') else None))
+        self._assert_error(response, status.HTTP_422_UNPROCESSABLE_ENTITY, code)
 
     # A valid request.
 
