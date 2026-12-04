@@ -114,6 +114,10 @@ class SplitRedemptionErrorSerializer(serializers.Serializer):  # pylint: disable
     """
     detail = serializers.CharField(help_text="What was wrong with the request.")
     code = serializers.CharField(help_text="A stable code to branch on, such as invalid_split_request.")
+
+
+class SplitRedemptionValidationErrorSerializer(SplitRedemptionErrorSerializer):  # pylint: disable=abstract-method
+    """Documents the body of a 422: the error envelope, plus ``canonical_price_cents`` with ``split_price_mismatch``."""
     canonical_price_cents = serializers.IntegerField(
         required=False,
         help_text="Only with split_price_mismatch: the price, in USD cents, that the legs must sum to.",
@@ -140,7 +144,7 @@ SPLIT_REDEMPTION_RESPONSES = {
         description='redemption_in_progress: another redemption of this content by this learner is pending.',
     ),
     status.HTTP_422_UNPROCESSABLE_ENTITY: OpenApiResponse(
-        SplitRedemptionErrorSerializer,
+        SplitRedemptionValidationErrorSerializer,
         description=(
             'Nothing is charged. code: invalid_split_request, content_not_found, split_not_supported_for_content, '
             'inactive_subsidy_creation_error, split_price_mismatch, split_leg_balance_exceeded or enrollment_error.'

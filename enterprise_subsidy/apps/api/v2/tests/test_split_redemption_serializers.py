@@ -119,11 +119,21 @@ class SplitRedemptionRequestSerializerTests(SimpleTestCase):
             'content_key: This field is required.; legs[1].quantity: Ensure this value is greater than or equal to 1.'
         )
 
+    @ddt.data(
+        ({'legs': [{}, {'quantity': ['Bad.']}]}, 'legs[1].quantity: Bad.'),  # DRF's list-based ListSerializer errors
+        ({'legs': [['Bad.']]}, 'legs[0]: Bad.'),
+        ('Bad.', 'Bad.'),
+        ({'legs': 'Bad.'}, 'legs: Bad.'),
+    )
+    @ddt.unpack
+    def test_format_validation_errors_shapes(self, errors, expected):
+        assert format_validation_errors(errors) == expected
+
     def test_a_body_that_is_not_a_json_object_is_invalid(self):
         assert _errors([_body()]) == 'Invalid data. Expected a dictionary, but got list.'
 
     @ddt.data(
-        _set(metadata=None),
+        lambda body: body.update(metadata=None),  # explicit null (_set() would remove the key)
         lambda body: body.pop('metadata'),
         _set(metadata={}),
         _set(metadata={'allow_late_enrollment': True, 'geag_first_name': 'Ada'}),
