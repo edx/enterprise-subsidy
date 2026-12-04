@@ -7,10 +7,13 @@ from datetime import timedelta
 from unittest import mock
 
 import ddt
+from django.core.exceptions import PermissionDenied
 from django.db import connection
+from django.http import Http404
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from drf_spectacular.generators import SchemaGenerator
+from edx_rest_framework_extensions.auth.jwt.cookies import jwt_cookie_name
 from openedx_ledger.models import Ledger, Transaction, UnitChoices
 from requests.exceptions import HTTPError
 from rest_framework import status
@@ -18,9 +21,11 @@ from rest_framework.reverse import reverse
 
 from enterprise_subsidy.apps.api.exceptions import ErrorCodes
 from enterprise_subsidy.apps.api.v1.tests.mixins import STATIC_ENTERPRISE_UUID, APITestMixin
+from enterprise_subsidy.apps.api.v2.serializers.split_redemptions import SPLIT_REDEMPTION_RESPONSES
+from enterprise_subsidy.apps.api.v2.views.split_redemption import SplitRedemptionCreate
 from enterprise_subsidy.apps.content_metadata.constants import ProductSources
 from enterprise_subsidy.apps.subsidy.constants import ENTERPRISE_SUBSIDY_OPERATOR_ROLE, SYSTEM_ENTERPRISE_OPERATOR_ROLE
-from enterprise_subsidy.apps.subsidy.tests.factories import USER_PASSWORD, SubsidyFactory, UserFactory
+from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentRecord
 from test_utils.utils import MockResponse
 
@@ -32,6 +37,13 @@ CONTENT_KEY = 'course-v1:edX+Demo+2026'
 OTHER_CUSTOMER_UUID = str(uuid.uuid4())
 # Tables a split redemption writes to, directly or through the ledger.
 DOMAIN_TABLE_PREFIXES = ('openedx_ledger_', 'transaction_split', 'subsidy_')
+VIEW_LOGGER = 'enterprise_subsidy.apps.api.v2.views.split_redemption'
+# Why a 403 was logged, for each reason the view denies.
+NOT_AN_OPERATOR = f'not an operator for enterprise customer {STATIC_ENTERPRISE_UUID}'
+MIXED_CUSTOMERS = (
+    f'they belong to different enterprise customers {sorted([STATIC_ENTERPRISE_UUID, OTHER_CUSTOMER_UUID])}'
+)
+MISSING_SUBSIDY = 'a subsidy does not exist'
 
 
 def _leg(index, **changes):
@@ -62,6 +74,7 @@ class SplitRedemptionCreateTests(APITestMixin):
         self.secondary.save()
 
     def _body(self, change=None):
+        """A valid request body for the two subsidies, with ``change`` applied to it if given."""
         body = {
             'lms_user_id': LMS_USER_ID,
             'content_key': CONTENT_KEY,
@@ -118,6 +131,13 @@ class SplitRedemptionCreateTests(APITestMixin):
         assert response.status_code == status.HTTP_403_FORBIDDEN, response.content
         assert response.json() == {'detail': 'Missing: subsidy.can_create_transactions', 'code': 'permission_denied'}
 
+    def _assert_denied_and_logged(self, body, reason):
+        """POSTs ``body``, asserts the 403 and that the log names the caller, the subsidies requested and ``reason``."""
+        with self.assertLogs(VIEW_LOGGER, level='INFO') as logs:
+            self._assert_forbidden(self._post(body))
+        subsidy_uuids = [leg['subsidy_uuid'] for leg in body['legs']]
+        assert f'Denied user {self.user.id} for subsidies {subsidy_uuids}: {reason}.' in logs.output[-1], logs.output
+
     def _assert_validated(self, response):
         """A request that passed every check: until ENT-12426 and ENT-12423 ship, it gets 501."""
         self._assert_error(response, status.HTTP_501_NOT_IMPLEMENTED, 'not_implemented')
@@ -131,6 +151,22 @@ class SplitRedemptionCreateTests(APITestMixin):
     def test_unauthenticated_is_401_with_the_error_envelope(self):
         self._assert_error(self._post(self._body()), status.HTTP_401_UNAUTHORIZED, 'not_authenticated')
 
+    def test_unsupported_content_type_is_415_with_the_error_envelope(self):
+        self.set_up_operator()
+        response = self._post('lms_user_id=42', content_type='text/plain', format=None)
+        self._assert_error(response, status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, 'unsupported_media_type')
+
+    @ddt.data(
+        (Http404, status.HTTP_404_NOT_FOUND, 'not_found'),
+        (PermissionDenied, status.HTTP_403_FORBIDDEN, 'permission_denied'),
+    )
+    @ddt.unpack
+    def test_django_errors_get_the_error_envelope(self, django_exception, status_code, code):
+        """DRF turns Django's Http404 and PermissionDenied into its own errors, without changing the view's ``exc``."""
+        self.set_up_operator()
+        with mock.patch.object(SplitRedemptionCreate, '_parse', side_effect=django_exception):
+            self._assert_error(self._post(self._body()), status_code, code)
+
     # Authorization (AC 1).
 
     @ddt.data(
@@ -140,7 +176,7 @@ class SplitRedemptionCreateTests(APITestMixin):
     )
     def test_non_operator_of_the_customer_is_403(self, set_up):
         set_up(self)
-        self._assert_forbidden(self._post(self._body()))
+        self._assert_denied_and_logged(self._body(), NOT_AN_OPERATOR)
 
     @ddt.data(
         {'jwt': True, 'database': True},
@@ -152,8 +188,9 @@ class SplitRedemptionCreateTests(APITestMixin):
         self._set_up_operator_for(STATIC_ENTERPRISE_UUID, jwt=jwt, database=database)
         self._assert_validated(self._post(self._body()))
 
-    @ddt.data('other_customer', 'unknown', 'soft_deleted')
-    def test_legs_without_one_existing_customer_are_403_even_for_a_global_operator(self, case):
+    @ddt.data(('other_customer', MIXED_CUSTOMERS), ('unknown', MISSING_SUBSIDY), ('soft_deleted', MISSING_SUBSIDY))
+    @ddt.unpack
+    def test_legs_without_one_existing_customer_are_403_even_for_a_global_operator(self, case, reason):
         """Mixed-customer legs, and legs naming a subsidy that doesn't exist, get the same 403 as a non-operator."""
         self.set_up_operator()
         secondary_uuid = self.secondary.uuid
@@ -163,17 +200,44 @@ class SplitRedemptionCreateTests(APITestMixin):
             secondary_uuid = uuid.uuid4()
         else:
             self.secondary.delete()
-        self._assert_forbidden(self._post(self._body(_leg(1, subsidy_uuid=str(secondary_uuid)))))
+        self._assert_denied_and_logged(self._body(_leg(1, subsidy_uuid=str(secondary_uuid))), reason)
+
+    @ddt.data(True, False)
+    def test_jwt_in_the_authorization_header_is_read_for_authorization(self, is_operator_of_the_customer):
+        """
+        enterprise-access sends its JWT in the Authorization header, with no cookie or session, and the operator role
+        must be read from it.
+        """
+        self._set_up_operator_for(
+            STATIC_ENTERPRISE_UUID if is_operator_of_the_customer else OTHER_CUSTOMER_UUID, database=False,
+        )
+        jwt = self.client.cookies[jwt_cookie_name()].value
+        self.client.logout()  # Also clears the cookies.
+
+        response = self._post(self._body(), HTTP_AUTHORIZATION=f'JWT {jwt}')
+
+        if is_operator_of_the_customer:
+            self._assert_validated(response)
+        else:
+            self._assert_forbidden(response)
+
+    def _log_in_as_superuser(self):
+        """A superuser with no operator role, in the JWT or the database."""
+        self.set_up_user(is_staff=True)
+        self.user.is_superuser = True
+        self.user.save()
 
     def test_superuser_is_still_denied_mixed_customer_legs(self):
         """
         Django grants superusers every permission whatever the context, so mixed customers must be denied explicitly.
         """
-        superuser = UserFactory(is_staff=True, is_superuser=True)
-        self.client.login(username=superuser.username, password=USER_PASSWORD)
+        self._log_in_as_superuser()
         other_subsidy = SubsidyFactory(enterprise_customer_uuid=OTHER_CUSTOMER_UUID)
+        self._assert_denied_and_logged(self._body(_leg(1, subsidy_uuid=str(other_subsidy.uuid))), MIXED_CUSTOMERS)
 
-        self._assert_forbidden(self._post(self._body(_leg(1, subsidy_uuid=str(other_subsidy.uuid)))))
+    def test_superuser_is_authorized_for_legs_of_one_customer(self):
+        """Deliberate, as on this service's other operator endpoints: a superuser needs no operator role."""
+        self._log_in_as_superuser()
         self._assert_validated(self._post(self._body()))
 
     # Request body (AC 2): 422 invalid_split_request. The serializer tests cover each rule.
@@ -331,6 +395,7 @@ class SplitRedemptionCreateTests(APITestMixin):
     # API schema (AC 7).
 
     def test_endpoint_is_documented_in_the_api_schema(self):
+        """The route publishes the request serializer and the documented responses of the contract."""
         schema = SchemaGenerator().get_schema(request=None, public=True)
         operation = schema['paths']['/api/v2/split-redemptions/']['post']
         components = schema['components']['schemas']
@@ -343,12 +408,15 @@ class SplitRedemptionCreateTests(APITestMixin):
         leg_schema = component(request_schema['properties']['legs']['items']['$ref'])
         assert set(leg_schema['required']) == {'subsidy_uuid', 'subsidy_access_policy_uuid', 'quantity'}
 
+        # Compared with the contract's response map, so this checks the route publishes it, whatever it holds.
         responses = operation['responses']
-        assert {'200', '201', '202', '403', '409', '422', '429', '501'} <= set(responses)
-        assert 'split_funding' in component(responses['201']['content']['application/json']['schema']['$ref'])[
-            'properties'
-        ]
-        for error_status in ('403', '409', '422', '429', '501'):
-            error_schema = component(responses[error_status]['content']['application/json']['schema']['$ref'])
-            assert set(error_schema['required']) == {'detail', 'code'}
-            assert error_schema['properties']['canonical_price_cents']['type'] == 'integer'
+        assert set(responses) == {str(status_code) for status_code in SPLIT_REDEMPTION_RESPONSES}
+        for status_code in SPLIT_REDEMPTION_RESPONSES:
+            response_schema = component(responses[str(status_code)]['content']['application/json']['schema']['$ref'])
+            if status.is_success(status_code):
+                assert 'split_funding' in response_schema['properties']
+                continue
+            assert set(response_schema['required']) == {'detail', 'code'}
+            # Only a 422 can be a split_price_mismatch.
+            is_unprocessable = status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert ('canonical_price_cents' in response_schema['properties']) == is_unprocessable
