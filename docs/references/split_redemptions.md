@@ -13,14 +13,18 @@ executes the split. The view is `SplitRedemptionCreate` in `apps/api/v2/views/sp
 - **ENT-12423 (next):** create both legs, enroll once with leg 1's id, commit; returns 201 or 202. It replaces
   `SplitRedemptionCreate._redeem()` and receives a `ValidatedSplitRedemption`.
 
+The API schema already documents 200, 201, 202 and 409, but until ENT-12426 and ENT-12423 ship the endpoint returns
+only errors and 501. Don't tell enterprise-access it works before then.
+
 ## Request
 `lms_user_id`, `content_key`, optional `metadata` (copied to each leg) and `legs`: exactly two
 `{subsidy_uuid, subsidy_access_policy_uuid, quantity}` in draw order, `quantity` in positive USD cents. There is no
 idempotency key: the enrollment (customer, learner, content) identifies a split (KD-15). There is no price override.
 
 ## Checks, in order
-Nothing is written when one fails. Every error, including DRF's own 401, 403, 405 and 415, has the
-`{"detail", "code"}` envelope (`SplitRedemptionCreate.handle_exception`).
+Nothing is written when one fails. Every error, including DRF's own 401, 403, 405 and 415 and the Django `Http404`
+and `PermissionDenied` it converts, has the `{"detail", "code"}` envelope (`SplitRedemptionCreate.handle_exception`
+reads `code` from the response's `detail`). Only the 422 schema documents `canonical_price_cents`.
 
 | # | Check | Failure |
 |---|---|---|
@@ -41,7 +45,15 @@ Nothing is written when one fails. Every error, including DRF's own 401, 403, 40
   spec's error table lists mixed customers under `invalid_split_request`. A subsidy that doesn't exist is also a 403,
   as on the other operator endpoints, and the message is the same, so a caller can't probe other customers.
 - **The missing-customer 403 is explicit, not left to edx-rbac.** The rules deny a `None` context, but Django's
-  `has_perm()` returns True for an active superuser whatever the context.
+  `has_perm()` returns True for an active superuser whatever the context. Once the legs name one customer, a superuser
+  passes without an operator role, as on the other operator endpoints. That is deliberate.
+- **Every 403 is logged with its reason.** The response is the same for every reason, so trace a 403 that
+  enterprise-access reports through the log line `[split redemption] Denied user <id> for subsidies [...]: <reason>`,
+  where the reason is a missing subsidy, the customers the subsidies belong to, or the customer the caller isn't an
+  operator for.
+- **enterprise-access sends its JWT in the Authorization header,** not a cookie. The edx-rbac rules find it through
+  the DRF request's `auth`, so `_authorize()` calls `crum.set_current_request(request)` before `has_perm()`; without it
+  a JWT-only operator gets a 403.
 - **`canonical_price_cents` is an integer.** `APIException` turns every value in a dict `detail` into a string, so
   `SplitPriceMismatchAPIException` sets it after `__init__`.
 - **Reserved metadata keys** come from the signatures of `Subsidy.create_transaction()` and
