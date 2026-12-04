@@ -13,7 +13,7 @@ from drf_spectacular.utils import extend_schema
 from edx_rest_framework_extensions.auth.jwt.authentication import JwtAuthentication
 from rest_framework import permissions, status
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.exceptions import APIException, ParseError
+from rest_framework.exceptions import ErrorDetail, ParseError
 from rest_framework.views import APIView
 
 from enterprise_subsidy.apps.api.exceptions import SplitRedemptionAPIException, SubsidyAPIException
@@ -68,18 +68,22 @@ class SplitRedemptionCreate(APIView):
         Until the guard, claim and execution steps ship, a valid request gets 501.
         """
         data = self._parse(request)
+        subsidy_uuids = [str(leg['subsidy_uuid']) for leg in data['legs']]
         legs = self._resolve_legs(data['legs'])
-        enterprise_customer_uuid = self._authorize(request, legs)
+        enterprise_customer_uuid = self._authorize(request, subsidy_uuids, legs)
         return self._redeem(enterprise_customer_uuid, data, legs)
 
     def handle_exception(self, exc):
         """
         Gives every error from this endpoint the ``{"detail", "code"}`` envelope, including those DRF raises itself
-        (401, 403, 405, 415, 429), so the caller can always branch on ``code``.
+        (401, 403, 405, 415), so the caller can always branch on ``code``.
         """
         response = super().handle_exception(exc)
-        if isinstance(exc, APIException) and isinstance(response.data, dict) and 'code' not in response.data:
-            response.data['code'] = exc.get_codes()
+        detail = response.data.get('detail') if isinstance(response.data, dict) else None
+        if isinstance(detail, ErrorDetail) and 'code' not in response.data:
+            # Read from the response, not ``exc``: DRF turns Django's Http404 and PermissionDenied into its own errors
+            # without changing ``exc``. A single ``detail`` message also always has a single string code.
+            response.data['code'] = detail.code
         return response
 
     def _parse(self, request):
@@ -100,7 +104,7 @@ class SplitRedemptionCreate(APIView):
         return serializer.validated_data
 
     @staticmethod
-    def _resolve_legs(requested_legs):
+    def _resolve_legs(requested_legs) -> tuple[SplitLeg, ...] | None:
         """
         Returns the requested legs as ``SplitLeg`` tuples, in draw order, or None if a subsidy doesn't exist (or is
         soft-deleted).
@@ -114,26 +118,39 @@ class SplitRedemptionCreate(APIView):
             for leg_order, leg in enumerate(requested_legs, start=1)
         )
 
-    def _authorize(self, request, legs):
+    def _authorize(self, request, subsidy_uuids, legs):
         """
         Returns the one enterprise customer that owns both subsidies, if the caller is an operator for it; else 403.
 
         A missing or mixed customer is denied here, not left to edx-rbac: Django grants a superuser every permission
-        whatever the context, so passing None on would let a superuser through.
+        whatever the context, so passing None on would let a superuser through. Once the legs name one customer, a
+        superuser passes whether or not they are an operator for it, as on this service's other operator endpoints:
+        that is deliberate.
         """
-        customer_uuids = {leg.subsidy.enterprise_customer_uuid for leg in legs} if legs else set()
+        if legs is None:
+            self._deny(request, subsidy_uuids, 'a subsidy does not exist')
+        customer_uuids = {leg.subsidy.enterprise_customer_uuid for leg in legs}
         if len(customer_uuids) != 1:
-            logger.info(
-                '%s Denied: the legs %s.', LOG_PREFIX,
-                'name a subsidy that does not exist' if legs is None else 'belong to different enterprise customers',
-            )
-            self.permission_denied(request, message=f'Missing: {PERMISSION_CAN_CREATE_TRANSACTIONS}')
+            customers = sorted(str(customer_uuid) for customer_uuid in customer_uuids)
+            self._deny(request, subsidy_uuids, f'they belong to different enterprise customers {customers}')
         enterprise_customer_uuid = customer_uuids.pop()
-        # The edx-rbac rules read the JWT from the current request, as its permission_required decorator ensures.
+        # The edx-rbac rules read the JWT from the current request: from its cookie, or, when the caller sends it in
+        # the Authorization header as enterprise-access does, from the DRF request's auth. Django's request, which crum
+        # holds otherwise, has no DRF auth. edx-rbac's permission_required decorator does the same.
         crum.set_current_request(request)
         if not request.user.has_perm(PERMISSION_CAN_CREATE_TRANSACTIONS, str(enterprise_customer_uuid)):
-            self.permission_denied(request, message=f'Missing: {PERMISSION_CAN_CREATE_TRANSACTIONS}')
+            self._deny(request, subsidy_uuids, f'not an operator for enterprise customer {enterprise_customer_uuid}')
         return enterprise_customer_uuid
+
+    def _deny(self, request, subsidy_uuids, reason):
+        """
+        Logs who was denied and why, then raises the 403. Its message is the same whatever the reason, so a caller
+        can't probe other customers' subsidies; the log has the reason, for tracing a 403 the caller reports.
+        """
+        logger.info(
+            '%s Denied user %s for subsidies %s: %s.', LOG_PREFIX, request.user.id, subsidy_uuids, reason,
+        )
+        self.permission_denied(request, message=f'Missing: {PERMISSION_CAN_CREATE_TRANSACTIONS}')
 
     def _redeem(self, enterprise_customer_uuid, data, legs):
         """
