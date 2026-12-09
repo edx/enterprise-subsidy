@@ -19,7 +19,7 @@ attrs==26.1.0
     #   jsonschema
     #   openedx-events
     #   referencing
-authlib==1.9.10
+authlib==1.9.11
     # via confluent-kafka
 avro==1.12.2
     # via confluent-kafka
@@ -27,7 +27,7 @@ backoff==2.2.1
     # via -r requirements/base.in
 billiard==4.3.2
     # via celery
-cachetools==8.0.2
+cachetools==8.0.5
     # via confluent-kafka
 celery==5.7.0
     # via openedx-events
@@ -59,7 +59,7 @@ code-annotations==3.1.0
     # via edx-toggles
 confluent-kafka[avro,schema-registry]==2.16.2
     # via -r requirements/base.in
-cryptography==50.0.2
+cryptography==51.0.1
     # via
     #   authlib
     #   joserfc
@@ -69,7 +69,7 @@ defusedxml==0.7.1
     # via
     #   python3-openid
     #   social-auth-core
-django==5.2.19
+django==5.2.20
     # via
     #   -c requirements/common_constraints.txt
     #   -r requirements/base.in
@@ -132,7 +132,7 @@ django-waffle==5.0.0
     #   edx-django-utils
     #   edx-drf-extensions
     #   edx-toggles
-djangoql==0.19.1
+djangoql==0.19.2
     # via
     #   -r requirements/base.in
     #   openedx-ledger
@@ -176,7 +176,7 @@ edx-drf-extensions==10.11.0
     #   edx-rbac
 edx-event-bus-kafka==6.2.0
     # via -r requirements/base.in
-edx-opaque-keys[django]==5.0.0
+edx-opaque-keys[django]==5.0.1
     # via
     #   edx-ccx-keys
     #   edx-drf-extensions
@@ -191,7 +191,7 @@ edx-toggles==6.1.2
     # via
     #   edx-auth-backends
     #   edx-event-bus-kafka
-fastavro==1.13.1
+fastavro==1.14.0
     # via
     #   confluent-kafka
     #   openedx-events
@@ -199,18 +199,18 @@ getsmarter-api-clients==0.6.3
     # via -r requirements/base.in
 h11==0.16.0
     # via httpcore2
-httpcore2==2.16.2
+httpcore2==2.18.1
     # via httpx2
-httpx2==2.16.2
+httpx2==2.18.1
     # via confluent-kafka
-idna==3.20
+idna==3.21
     # via
     #   anyio
     #   httpx2
     #   requests
 importlib-resources==7.1.0
     # via swagger-spec-validator
-inflection==0.5.1
+inflection==0.6.1
     # via
     #   drf-spectacular
     #   drf-yasg
@@ -270,7 +270,7 @@ pyjwt[crypto]==2.15.1
     #   social-auth-core
 pymemcache==4.0.0
     # via -r requirements/base.in
-pymongo==4.20.1
+pymongo==4.20.2
     # via edx-opaque-keys
 pynacl==1.6.2
     # via edx-django-utils
@@ -278,7 +278,7 @@ python-dateutil==2.9.0.post0
     # via
     #   -r requirements/base.in
     #   celery
-python-slugify==9.2.0
+python-slugify==9.2.1
     # via code-annotations
 python3-openid==3.2.0
     # via social-auth-core
@@ -374,7 +374,7 @@ vine==5.1.0
     #   amqp
     #   celery
     #   kombu
-wcwidth==0.9.5
+wcwidth==0.9.6
     # via prompt-toolkit
 
 # The following packages are considered to be unsafe in a requirements file:
