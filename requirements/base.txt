@@ -24,7 +24,7 @@ authlib==1.9.10
 avro==1.12.2
     # via confluent-kafka
 backoff==2.2.1
-    # via -r requirements/base.in
+    # via -r base.in
 billiard==4.3.2
     # via celery
 cachetools==8.0.2
@@ -58,7 +58,7 @@ click-repl==0.4.1
 code-annotations==3.1.0
     # via edx-toggles
 confluent-kafka[avro,schema-registry]==2.16.2
-    # via -r requirements/base.in
+    # via -r base.in
 cryptography==50.0.2
     # via
     #   authlib
@@ -69,10 +69,10 @@ defusedxml==0.7.1
     # via
     #   python3-openid
     #   social-auth-core
-django==5.2.19
+django==5.2.20
     # via
-    #   -c requirements/common_constraints.txt
-    #   -r requirements/base.in
+    #   -c common_constraints.txt
+    #   -r base.in
     #   django-clearcache
     #   django-cors-headers
     #   django-crum
@@ -97,9 +97,9 @@ django==5.2.19
     #   openedx-ledger
     #   social-auth-app-django
 django-clearcache==1.2.1
-    # via -r requirements/base.in
+    # via -r base.in
 django-cors-headers==4.9.0
-    # via -r requirements/base.in
+    # via -r base.in
 django-crum==0.7.9
     # via
     #   edx-django-utils
@@ -107,38 +107,38 @@ django-crum==0.7.9
     #   edx-toggles
 django-extensions==4.1
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 django-filter==26.2
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 django-log-request-id==2.1.2
-    # via -r requirements/base.in
+    # via -r base.in
 django-model-utils==5.0.0
     # via edx-rbac
 django-object-actions==5.1.2
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 django-simple-history==3.4.0
     # via
-    #   -c requirements/constraints.txt
-    #   -r requirements/base.in
+    #   -c constraints.txt
+    #   -r base.in
     #   openedx-ledger
 django-waffle==5.0.0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   edx-django-utils
     #   edx-drf-extensions
     #   edx-toggles
 djangoql==0.19.1
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 djangorestframework==3.18.3
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   drf-jwt
     #   drf-spectacular
     #   drf-yasg
@@ -148,20 +148,20 @@ dnspython==2.9.2
 drf-jwt==1.19.2
     # via edx-drf-extensions
 drf-spectacular==0.30.0
-    # via -r requirements/base.in
+    # via -r base.in
 drf-yasg==1.21.18
-    # via -r requirements/base.in
+    # via -r base.in
 edx-auth-backends==5.1.1
-    # via -r requirements/base.in
+    # via -r base.in
 edx-ccx-keys==3.0.0
     # via openedx-events
 edx-django-release-util==1.5.0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 edx-django-utils==8.2.1
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   edx-auth-backends
     #   edx-drf-extensions
     #   edx-event-bus-kafka
@@ -172,10 +172,10 @@ edx-django-utils==8.2.1
     #   openedx-ledger
 edx-drf-extensions==10.11.0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   edx-rbac
 edx-event-bus-kafka==6.2.0
-    # via -r requirements/base.in
+    # via -r base.in
 edx-opaque-keys[django]==5.0.0
     # via
     #   edx-ccx-keys
@@ -183,10 +183,10 @@ edx-opaque-keys[django]==5.0.0
     #   openedx-events
 edx-rbac==3.1.0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 edx-rest-api-client==7.1.2
-    # via -r requirements/base.in
+    # via -r base.in
 edx-toggles==6.1.2
     # via
     #   edx-auth-backends
@@ -196,7 +196,7 @@ fastavro==1.13.1
     #   confluent-kafka
     #   openedx-events
 getsmarter-api-clients==0.6.3
-    # via -r requirements/base.in
+    # via -r base.in
 h11==0.16.0
     # via httpcore2
 httpcore2==2.16.2
@@ -220,7 +220,7 @@ joserfc==1.8.0
     # via authlib
 jsonfield2==4.0.0.post0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 jsonschema==4.26.0
     # via
@@ -234,8 +234,8 @@ markupsafe==3.0.4
     # via jinja2
 mysqlclient==2.3.2
     # via
-    #   -c requirements/common_constraints.txt
-    #   -r requirements/base.in
+    #   -c common_constraints.txt
+    #   -r base.in
     #   openedx-ledger
 oauthlib==4.0.1
     # via
@@ -243,14 +243,14 @@ oauthlib==4.0.1
     #   requests-oauthlib
     #   social-auth-core
 openedx-atlas==0.7.2
-    # via -r requirements/base.in
+    # via -r base.in
 openedx-events==11.3.0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   edx-event-bus-kafka
     #   openedx-ledger
 openedx-ledger==2.1.0
-    # via -r requirements/base.in
+    # via -r base.in
 packaging==26.4
     # via drf-yasg
 ply==3.11
@@ -269,14 +269,14 @@ pyjwt[crypto]==2.15.1
     #   edx-rest-api-client
     #   social-auth-core
 pymemcache==4.0.0
-    # via -r requirements/base.in
+    # via -r base.in
 pymongo==4.20.1
     # via edx-opaque-keys
 pynacl==1.6.2
     # via edx-django-utils
 python-dateutil==2.9.0.post0
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   celery
 python-slugify==9.2.0
     # via code-annotations
@@ -317,7 +317,7 @@ rpds-py==2026.9.1
     #   referencing
 rules==3.5
     # via
-    #   -r requirements/base.in
+    #   -r base.in
     #   openedx-ledger
 semantic-version==2.10.0
     # via edx-drf-extensions
@@ -329,13 +329,13 @@ six==1.17.0
     #   python-dateutil
 social-auth-app-django==5.9.0
     # via
-    #   -c requirements/common_constraints.txt
-    #   -c requirements/constraints.txt
+    #   -c common_constraints.txt
+    #   -c constraints.txt
     #   edx-auth-backends
 social-auth-core==4.9.1
     # via
-    #   -c requirements/common_constraints.txt
-    #   -c requirements/constraints.txt
+    #   -c common_constraints.txt
+    #   -c constraints.txt
     #   edx-auth-backends
     #   social-auth-app-django
 sqlparse==0.6.1
