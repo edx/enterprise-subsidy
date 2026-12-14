@@ -2,12 +2,15 @@
 Streams Learner Credit spend (transactions) as CSV rows, for the admin "Spent" report download.
 """
 import csv
+import logging
 from decimal import Decimal
 
 from openedx_ledger.models import UnitChoices
 
 from enterprise_subsidy.apps.subsidy.constants import CENTS_PER_DOLLAR
 from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
+
+logger = logging.getLogger(__name__)
 
 # https://owasp.org/www-community/attacks/CSV_Injection
 FORMULA_TRIGGER_CHARACTERS = ('=', '+', '-', '@', '\t', '\r', '\n')
@@ -25,15 +28,22 @@ def escape_formula(value):
     return value
 
 
-def format_amount_spent(transaction):
+def format_spend_quantity(quantity, ledger_unit):
     """
-    Returns (amount, unit label). Spend is negative, so it is negated (not ``abs()``-ed) to keep a stray credit
-    visible.
+    Returns (amount, unit label) for a ledger quantity. Spend is negative, so it is negated (not ``abs()``-ed) to keep
+    a stray credit visible.
     """
-    spent = -transaction.quantity
-    if transaction.ledger.unit == UnitChoices.SEATS:
+    spent = -quantity
+    if ledger_unit == UnitChoices.SEATS:
         return str(spent), 'Seats'
     return f'{Decimal(spent) / CENTS_PER_DOLLAR:.2f}', 'USD'
+
+
+def format_amount_spent(transaction):
+    """
+    Returns (amount, unit label) for the transaction's own quantity.
+    """
+    return format_spend_quantity(transaction.quantity, transaction.ledger.unit)
 
 
 def get_spend_status(transaction):
@@ -51,6 +61,39 @@ def format_datetime(value):
     return value.strftime('%Y-%m-%d %H:%M:%S') if value else ''
 
 
+def get_split_record(transaction):
+    """
+    The split enrollment record ``transaction`` is a leg of, or None for a single-budget spend. A missing reverse
+    one-to-one raises ``RelatedObjectDoesNotExist`` (an AttributeError), which ``getattr`` turns into None.
+
+    Also None, with an error logged, if the record belongs to another enterprise customer than the transaction's
+    subsidy, as for ``split_funding`` on the admin list: nothing in the database enforces it, and the report must not
+    show another customer's split.
+    """
+    split_leg = getattr(transaction, 'split_leg', None)
+    if split_leg is None:
+        return None
+    record = split_leg.split_record
+    subsidy = getattr(transaction.ledger, 'subsidy', None)
+    if getattr(subsidy, 'enterprise_customer_uuid', None) != record.enterprise_customer_uuid:
+        logger.error(
+            'Split enrollment %s belongs to enterprise customer %s, not to the subsidy of transaction %s; '
+            'exporting the transaction as single-budget spend.',
+            record.uuid,
+            record.enterprise_customer_uuid,
+            transaction.uuid,
+        )
+        return None
+    return record
+
+
+def optimize_spend_report_queryset(queryset):
+    """
+    Join everything ``spend_report_row()`` reads into the report's one query, so rows make no queries of their own.
+    """
+    return queryset.select_related('ledger__subsidy', 'reversal', 'split_leg__split_record')
+
+
 SPEND_REPORT_HEADERS = (
     'Learner Email',
     'Learner ID',
@@ -62,7 +105,24 @@ SPEND_REPORT_HEADERS = (
     'Unit',
     'Status',
     'Policy UUID',
+    # Spec OQ-24. A split-funded enrollment stays one row per leg; Split Record UUID pairs a split's rows.
+    'Split Funded',
+    'Total Price',
+    'Split Record UUID',
 )
+
+
+def split_funding_cells(transaction, amount_spent):
+    """
+    The Split Funded, Total Price and Split Record UUID cells. A split leg's Total Price is its split record's total,
+    formatted like Amount Spent (so both legs of a split show the same total); a single-budget spend's is its own
+    ``amount_spent``.
+    """
+    split_record = get_split_record(transaction)
+    if split_record is None:
+        return 'No', amount_spent, ''
+    total_price, _ = format_spend_quantity(split_record.total_quantity, transaction.ledger.unit)
+    return 'Yes', total_price, split_record.uuid
 
 
 def spend_report_row(transaction):
@@ -81,6 +141,7 @@ def spend_report_row(transaction):
         unit,
         get_spend_status(transaction),
         transaction.subsidy_access_policy_uuid,
+        *split_funding_cells(transaction, amount),
     )
 
 

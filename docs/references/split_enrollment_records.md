@@ -63,6 +63,10 @@ spend CSV's "Refunded" status and reconciliation); it is never inferred from the
   transaction, subsidy and reversal. Legs are sorted in Python, since `order_by()` on a prefetched manager queries
   again.
 
+## Spend CSV export
+**ENT-12450**, spec OQ-24. The admin spend CSV keeps one row per leg and adds Split Funded, Total Price (the record's
+`total_quantity`) and Split Record UUID columns; see `learner_credit_spend_export.md`.
+
 ## Gotchas
 - **One live split per enrollment is enforced by the database.** The unique constraint `unique_live_split` covers
   (customer, learner, content key, `is_live`). `is_live` is True while `pending`, `committed` or `reversing`, and

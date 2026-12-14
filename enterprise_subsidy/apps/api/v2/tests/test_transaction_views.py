@@ -31,7 +31,7 @@ from enterprise_subsidy.apps.subsidy.constants import (
 )
 from enterprise_subsidy.apps.subsidy.models import ContentNotFoundForCustomerException
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
-from enterprise_subsidy.apps.transaction.models import SplitEnrollmentStates
+from enterprise_subsidy.apps.transaction.models import SplitEnrollmentRecord, SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.reconciliation import split_leg_idempotency_key
 from enterprise_subsidy.apps.transaction.tests.factories import SplitEnrollmentLegFactory, SplitEnrollmentRecordFactory
 
@@ -1075,7 +1075,24 @@ class TransactionAdminExportViewTests(APITestMixin):
             'Unit': 'USD',
             'Status': 'Spent',
             'Policy UUID': str(self.policy_uuid),
+            'Split Funded': 'No',
+            'Total Price': '10.50',
+            'Split Record UUID': '',
         }]
+
+    def test_header_row(self):
+        """
+        Golden header: the original columns keep their names and order, and the split columns (OQ-24) are appended.
+        """
+        self.set_up_admin()
+
+        response = self.client.get(self._url())
+        header_line = b''.join(response.streaming_content).decode('utf-8').split('\r\n')[0]
+
+        assert header_line == (
+            '\ufeffLearner Email,Learner ID,Course Title,Course Key,Date Spent (UTC),Course Start Date (UTC),'
+            'Amount Spent,Unit,Status,Policy UUID,Split Funded,Total Price,Split Record UUID'
+        )
 
     def test_unknown_course_start_date_is_blank(self):
         """A spend whose course run start date was never captured exports a blank cell, as the Spent table does."""
@@ -1200,7 +1217,10 @@ class TransactionAdminExportViewTests(APITestMixin):
     )
     @ddt.unpack
     def test_amounts(self, unit, quantity, expected_amount, expected_unit):
-        """USD amounts use exact decimal arithmetic; seats are not converted from cents."""
+        """
+        USD amounts use exact decimal arithmetic; seats are not converted from cents. A single-budget spend isn't
+        split, so its Total Price is its Amount Spent.
+        """
         subsidy = SubsidyFactory(enterprise_customer_uuid=self.enterprise_uuid, unit=unit, starting_balance=100000)
         self._create_spend(ledger=subsidy.ledger, quantity=quantity)
         self.set_up_admin()
@@ -1208,6 +1228,9 @@ class TransactionAdminExportViewTests(APITestMixin):
         _, rows = self._export(subsidy_uuid=subsidy.uuid)
 
         assert (rows[0]['Amount Spent'], rows[0]['Unit']) == (expected_amount, expected_unit)
+        assert (rows[0]['Split Funded'], rows[0]['Total Price'], rows[0]['Split Record UUID']) == (
+            'No', expected_amount, '',
+        )
 
     @ddt.data(
         ('operator', status.HTTP_200_OK),
@@ -1275,10 +1298,9 @@ class TransactionAdminExportViewTests(APITestMixin):
         assert count_queries() == queries_for_one_row
 
 
-@ddt.ddt
-class TransactionAdminListSplitFundingTests(APITestMixin):
+class SplitFundingTestMixin:
     """
-    Tests for ``split_funding`` on the admin transaction list (ENT-12419, spec KD-13 / REQ-008).
+    Two subsidies of one enterprise customer, and helpers to create spend and split enrollments across them.
     """
     def setUp(self):
         super().setUp()
@@ -1343,6 +1365,12 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
             )
         return record, transactions
 
+
+@ddt.ddt
+class TransactionAdminListSplitFundingTests(SplitFundingTestMixin, APITestMixin):
+    """
+    Tests for ``split_funding`` on the admin transaction list (ENT-12419, spec KD-13 / REQ-008).
+    """
     def _expected_split_funding(self, record, transactions, reversed_flags=(False, False)):
         subsidies = {1: self.primary_subsidy, 2: self.secondary_subsidy}
         policies = {1: self.primary_policy_uuid, 2: self.secondary_policy_uuid}
@@ -1633,3 +1661,124 @@ class TransactionAdminListSplitFundingTests(APITestMixin):
         assert len(response.json()['results']) == 4
         assert len(with_splits) == len(without_splits)
         assert not any('transaction_splitenrollment' in query['sql'] for query in with_splits.captured_queries)
+
+
+@ddt.ddt
+class TransactionAdminExportSplitColumnsTests(SplitFundingTestMixin, APITestMixin):
+    """
+    Tests for the spend CSV's Split Funded, Total Price and Split Record UUID columns (ENT-12450, spec OQ-24).
+    """
+    def _export_rows(self, subsidy):
+        response = self.client.get(reverse('api:v2:transaction-admin-export', args=[subsidy.uuid]))
+        assert response.status_code == status.HTTP_200_OK
+        content = b''.join(response.streaming_content).decode('utf-8-sig')
+        return {row['Amount Spent']: row for row in csv.DictReader(io.StringIO(content, newline=''))}
+
+    @ddt.data('admin', 'operator')
+    def test_each_leg_row_shows_the_split(self, role):
+        """
+        A split stays one row per leg, each in its own subsidy's report, with its own Amount Spent and Policy UUID.
+        Both rows show Split Funded, the split's total and the same Split Record UUID, which pairs them.
+        """
+        getattr(self, f'set_up_{role}')()
+        record, _ = self._create_split(leg_quantities=(-3000, -2025))
+        self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+
+        primary_rows = self._export_rows(self.primary_subsidy)
+        secondary_rows = self._export_rows(self.secondary_subsidy)
+
+        assert len(primary_rows) == 2
+        assert len(secondary_rows) == 1
+        for row, policy_uuid in (
+            (primary_rows['30.00'], self.primary_policy_uuid),
+            (secondary_rows['20.25'], self.secondary_policy_uuid),
+        ):
+            assert row['Policy UUID'] == str(policy_uuid)
+            assert (row['Unit'], row['Status']) == ('USD', 'Spent')
+            assert (row['Split Funded'], row['Total Price'], row['Split Record UUID']) == (
+                'Yes', '50.25', str(record.uuid),
+            )
+        single_budget_row = primary_rows['15.00']
+        assert (
+            single_budget_row['Split Funded'], single_budget_row['Total Price'], single_budget_row['Split Record UUID']
+        ) == ('No', '15.00', '')
+
+    @ddt.data(
+        # (state of the split record, legs with a committed reversal)
+        (SplitEnrollmentStates.REVERSING, (2,)),
+        (SplitEnrollmentStates.REVERSING, (1,)),
+        (SplitEnrollmentStates.REVERSED, (1, 2)),
+    )
+    @ddt.unpack
+    def test_reversed_leg_still_shows_its_split(self, record_state, reversed_legs):
+        """
+        A refunded leg is still a leg of its split: its row says Refunded and keeps the split's columns, including
+        the record's total (not net of refunds).
+        """
+        self.set_up_admin()
+        record, _ = self._create_split(state=record_state, reversed_legs=reversed_legs)
+
+        rows = [*self._export_rows(self.primary_subsidy).values(), *self._export_rows(self.secondary_subsidy).values()]
+
+        assert [row['Status'] for row in rows] == [
+            'Refunded' if leg_order in reversed_legs else 'Spent' for leg_order in (1, 2)
+        ]
+        assert {(row['Split Funded'], row['Total Price'], row['Split Record UUID']) for row in rows} == {
+            ('Yes', '50.00', str(record.uuid)),
+        }
+
+    @ddt.data('=1+1', '@SUM(A1)', '-2+3')
+    def test_split_leg_text_cells_are_still_escaped(self, content_title):
+        """
+        The split columns don't bypass the CSV-injection escaping of untrusted text on the same row.
+        """
+        self.set_up_admin()
+        record, transactions = self._create_split()
+        Transaction.objects.filter(uuid=transactions[1].uuid).update(
+            content_title=content_title, lms_user_email=content_title,
+        )
+
+        row = self._export_rows(self.primary_subsidy)['30.00']
+
+        assert row['Course Title'] == row['Learner Email'] == "'" + content_title
+        assert (row['Split Funded'], row['Split Record UUID']) == ('Yes', str(record.uuid))
+
+    @mock.patch('enterprise_subsidy.apps.api.csv_exports.logger')
+    def test_split_of_another_customer_is_not_shown(self, mock_logger):
+        """
+        As for split_funding on the admin list, a split record of another enterprise customer is withheld: the row is
+        exported as single-budget spend and an error is logged.
+        """
+        self.set_up_admin()
+        record, _ = self._create_split()
+        SplitEnrollmentRecord.objects.filter(uuid=record.uuid).update(enterprise_customer_uuid=uuid.uuid4())
+
+        row = self._export_rows(self.primary_subsidy)['30.00']
+
+        assert (row['Split Funded'], row['Total Price'], row['Split Record UUID']) == ('No', '30.00', '')
+        mock_logger.error.assert_called_once()
+
+    def test_query_count_does_not_grow_with_rows(self):
+        """
+        Guards against N+1 queries in the split columns: one single-budget row costs as many queries as many split
+        legs (some refunded) and single-budget rows.
+        """
+        self.set_up_admin()
+        self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid)
+        self._export_rows(self.primary_subsidy)  # The first JWT-authenticated request also updates the user record.
+
+        with CaptureQueriesContext(connection) as one_row_queries:
+            self._export_rows(self.primary_subsidy)
+        for i in range(6):
+            self._create_split(
+                state=SplitEnrollmentStates.REVERSING if i % 2 else SplitEnrollmentStates.COMMITTED,
+                leg_quantities=(-3000 - i, -2000),
+                reversed_legs=(1,) if i % 2 else (),
+            )
+            self._create_spend(self.primary_subsidy.ledger, -100 * (i + 1), self.primary_policy_uuid)
+        with CaptureQueriesContext(connection) as many_rows_queries:
+            rows = self._export_rows(self.primary_subsidy)
+
+        assert len(many_rows_queries) == len(one_row_queries)
+        assert len(rows) == 13
+        assert sum(row['Split Funded'] == 'Yes' for row in rows.values()) == 6

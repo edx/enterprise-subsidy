@@ -18,7 +18,7 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import APIException, NotFound, ParseError, PermissionDenied, Throttled
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 
-from enterprise_subsidy.apps.api.csv_exports import iter_spend_report_csv
+from enterprise_subsidy.apps.api.csv_exports import iter_spend_report_csv, optimize_spend_report_queryset
 from enterprise_subsidy.apps.api.exceptions import ErrorCodes, TransactionCreationAPIException
 from enterprise_subsidy.apps.api.filters import TransactionAdminFilterSet, TransactionExportFilterSet
 from enterprise_subsidy.apps.api.paginators import TransactionListPaginator
@@ -331,9 +331,9 @@ class TransactionAdminExport(TransactionBaseViewMixin, generics.GenericAPIView):
 
     def get_queryset(self):
         """
-        The subsidy's spend, newest first.
+        The subsidy's spend, newest first, with everything the CSV rows read (including split info) joined in.
         """
-        return self.subsidy.spend_transactions().select_related('ledger').order_by('-created', 'uuid')
+        return optimize_spend_report_queryset(self.subsidy.spend_transactions()).order_by('-created', 'uuid')
 
     def check_requested_enterprise_customer(self):
         """
