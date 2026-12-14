@@ -31,6 +31,15 @@ infinite loops are terminated.
   ↳ Emit LEDGER_TRANSACTION_REVERSED openedx event.
 * LEDGER_TRANSACTION_REVERSED triggers the `update_assignment_status_for_reversed_transaction()` handler.
   ↳ Updates any assignments as needed.
+
+3. When the reversed transaction is one leg of a split enrollment (either scenario above, on either leg):
+=========================================================================================================
+* `listen_for_transaction_reversal()` first calls `start_split_refund_cascade()`, before it revokes fulfillments.
+  ↳ Move the split to `reversing`, in the same database transaction as the reversal (a failed revoke rolls both back).
+  ↳ After the commit, reverse each other leg that has no reversal yet (`split_refunds.refund_split_legs()`).
+    ↳ Each of those reversals emits TRANSACTION_REVERSED again: its fulfillment cancel is a no-op (already
+      canceled), and every leg already has a reversal, so no further reversal is written. <---THIS TERMINATES THE LOOP!
+  ↳ Once every leg is reversed, mark the split `reversed`, which releases its enrollment.
 """
 import logging
 from uuid import UUID
@@ -51,6 +60,7 @@ from enterprise_subsidy.apps.transaction.api import (
     reverse_transaction
 )
 from enterprise_subsidy.apps.transaction.exceptions import TransactionFulfillmentCancelationException
+from enterprise_subsidy.apps.transaction.split_refunds import start_split_refund_cascade
 from enterprise_subsidy.apps.transaction.utils import unenrollment_can_be_refunded
 
 logger = logging.getLogger(__name__)
@@ -73,6 +83,9 @@ def listen_for_transaction_reversal(sender, **kwargs):
         msg = f"transaction: {transaction.uuid} has no platform fulfillment uuid, unable to unenroll"
         logger.info(msg)
         raise ValueError(msg)
+    # If this transaction is one leg of a split enrollment, refund its other legs too (spec KD-7). This runs before
+    # the cancel, so if it fails, the reversal rolls back before the learner is unenrolled or anyone is told.
+    start_split_refund_cascade(transaction)
     try:
         cancel_transaction_external_fulfillment(transaction)
         cancel_transaction_fulfillment(transaction)
