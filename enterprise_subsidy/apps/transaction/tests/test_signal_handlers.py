@@ -49,12 +49,15 @@ class TransactionSignalHandlerTestCase(TestCase):
         ledger = LedgerFactory()
         transaction = TransactionFactory(ledger=ledger, quantity=100, fulfillment_identifier='foobar')
         reversal = ReversalFactory(transaction=transaction)
-        TRANSACTION_REVERSED.send(sender=self, reversal=reversal)
+        with self.captureOnCommitCallbacks() as callbacks:
+            TRANSACTION_REVERSED.send(sender=self, reversal=reversal)
         assert mock_oauth_client.return_value.post.call_args.args == (
             EnterpriseApiClient.enterprise_subsidy_fulfillment_endpoint +
             f"{transaction.fulfillment_identifier}/cancel-fulfillment",
         )
         mock_send_event_bus_reversed.assert_called_once_with(transaction)
+        # The transaction isn't a split leg, so no split refund cascade is scheduled.
+        assert not callbacks
 
     @mock.patch('enterprise_subsidy.apps.transaction.signals.handlers.send_transaction_reversed_event')
     @mock.patch('enterprise_subsidy.apps.fulfillment.api.GetSmarterEnterpriseApiClient')

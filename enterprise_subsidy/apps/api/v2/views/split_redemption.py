@@ -1,25 +1,30 @@
 """
 ``POST /api/v2/split-redemptions/``: redeem one enrollment from two subsidies at once (spec KD-2).
 
-Step 1 of the split redemption contract: authorize and validate the request, writing nothing. A valid request gets
-501 until the guard and claim (ENT-12426) and the legs, enrollment and commit (ENT-12423) ship.
+Steps 1 and 2 of the split redemption contract, writing nothing: authorize and validate the request (ENT-12422), then
+the duplicate guard (ENT-12426), which returns a redemption that already holds the enrollment with 200 or 409. A valid
+request with no such redemption gets 501 until ENT-12423 ships the claim, the legs, the enrollment and the commit.
+
+The claim (step 3, the live ``SplitEnrollmentRecord``) is deliberately not done here yet: on its own it would leave a
+pending live record that answers the learner's every retry with 409 until reconciliation fails it. ENT-12423 claims
+together with the steps that follow it.
 """
 import logging
-from dataclasses import dataclass
-from uuid import UUID
 
 import crum
 from drf_spectacular.utils import extend_schema
 from edx_rest_framework_extensions.auth.jwt.authentication import JwtAuthentication
-from openedx_ledger.models import UnitChoices
+from openedx_ledger.models import Transaction, UnitChoices
 from requests.exceptions import HTTPError
 from rest_framework import permissions, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import ErrorDetail, ParseError
+from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from enterprise_subsidy.apps.api.exceptions import (
     ErrorCodes,
+    RedemptionInProgressAPIException,
     SplitPriceMismatchAPIException,
     SplitRedemptionAPIException,
     SubsidyAPIException
@@ -30,37 +35,19 @@ from enterprise_subsidy.apps.api.v2.serializers.split_redemptions import (
     SplitRedemptionRequestSerializer,
     format_validation_errors
 )
+from enterprise_subsidy.apps.api.v2.serializers.transactions import TransactionAdminSerializer
 from enterprise_subsidy.apps.content_metadata.constants import ProductSources
 from enterprise_subsidy.apps.subsidy.constants import PERMISSION_CAN_CREATE_TRANSACTIONS
 from enterprise_subsidy.apps.subsidy.models import ContentNotFoundForCustomerException, Subsidy
+from enterprise_subsidy.apps.transaction.split_redemption import (
+    SplitLeg,
+    ValidatedSplitRedemption,
+    find_existing_redemption
+)
 
 logger = logging.getLogger(__name__)
 
 LOG_PREFIX = '[split redemption]'
-
-
-@dataclass(frozen=True)
-class SplitLeg:
-    """
-    One leg of a split redemption: the amount, in positive USD cents, that ``subsidy`` pays through the given budget.
-    """
-    leg_order: int
-    subsidy: Subsidy
-    subsidy_access_policy_uuid: UUID
-    quantity: int
-
-
-@dataclass(frozen=True)
-class ValidatedSplitRedemption:
-    """
-    A split redemption request that passed every check, ready for the guard, claim and execution steps.
-    """
-    enterprise_customer_uuid: UUID
-    lms_user_id: int
-    content_key: str
-    metadata: dict
-    legs: tuple  # SplitLeg, in draw order: leg 1 first
-    canonical_price_cents: int
 
 
 class SplitRedemptionCreate(APIView):
@@ -95,8 +82,14 @@ class SplitRedemptionCreate(APIView):
            ``split_price_mismatch`` with ``canonical_price_cents``.
 
         Errors the caller must not retry (3 and 4) come before the ones that make it re-plan once (5 and 6), so a
-        request that can never succeed doesn't cost a re-plan. Until the guard, claim and execution steps ship, a valid
-        request gets 501.
+        request that can never succeed doesn't cost a re-plan.
+
+        Then the **guard**: if this learner already has a redemption of this content in any of the customer's ledgers,
+        it is returned and nothing is written. A ``created`` or ``pending`` one is 409 ``redemption_in_progress``, with
+        it as ``transaction``. So is a committed leg of a split that is still ``pending`` or is being refunded
+        (``reversing``). Otherwise a committed one without a reversal is 200, with it as the body. For a split, the
+        transaction is its leg 1, with ``split_funding``. Until the claim and execution steps ship, a valid request
+        with no such redemption gets 501.
         """
         data = self._parse(request)
         subsidy_uuids = [str(leg['subsidy_uuid']) for leg in data['legs']]
@@ -256,10 +249,15 @@ class SplitRedemptionCreate(APIView):
 
     def _redeem(self, redemption):
         """
-        Runs the guard, claim and execution steps of the split redemption contract (steps 2 to 7).
-
-        Not implemented yet: ENT-12426 (guard and claim) and ENT-12423 (legs, enrollment and commit) replace this.
+        Runs the split redemption contract from step 2, the guard. A redemption that already holds the enrollment is
+        returned. Otherwise, 501: ENT-12423 adds the claim (whose conflict it returns through
+        ``_existing_redemption_response()``), the legs, the enrollment and the commit.
         """
+        existing = find_existing_redemption(
+            redemption.enterprise_customer_uuid, redemption.lms_user_id, redemption.content_key,
+        )
+        if existing is not None:
+            return self._existing_redemption_response(redemption, existing)
         logger.info(
             '%s Validated, but not executed yet: customer %s, learner %s, content %s, subsidies %s.', LOG_PREFIX,
             redemption.enterprise_customer_uuid, redemption.lms_user_id, redemption.content_key,
@@ -269,3 +267,33 @@ class SplitRedemptionCreate(APIView):
             detail='Split redemptions are not available yet.', code='not_implemented',
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
         )
+
+    @staticmethod
+    def _existing_redemption_response(redemption, existing):
+        """
+        Responds with an ``ExistingRedemption``: 200 with its transaction as the body when it is done; else raises 409
+        ``redemption_in_progress`` with the transaction, or None, as ``transaction``. The transaction carries
+        ``split_funding``. This is an operator endpoint: enterprise-access must not pass ``split_funding`` on to the
+        learner (KD-14).
+        """
+        transaction_data = None
+        if existing.transaction is not None:
+            ledger_transaction = TransactionAdminSerializer.optimize_queryset(
+                Transaction.objects.select_related('ledger', 'reversal').prefetch_related('external_reference'),
+            ).get(uuid=existing.transaction.uuid)
+            transaction_data = TransactionAdminSerializer(ledger_transaction).data
+        transaction_uuid = existing.transaction.uuid if existing.transaction is not None else None
+        logger.info(
+            '%s Learner %s already has a redemption of %s for customer %s, %s: transaction %s.', LOG_PREFIX,
+            redemption.lms_user_id, redemption.content_key, redemption.enterprise_customer_uuid,
+            'in progress' if existing.in_progress else 'committed', transaction_uuid,
+        )
+        if existing.in_progress:
+            raise RedemptionInProgressAPIException(
+                transaction_data,
+                detail=(
+                    f'A redemption of {redemption.content_key} by learner {redemption.lms_user_id} is in progress: '
+                    f'transaction {transaction_uuid}.'
+                ),
+            )
+        return Response(transaction_data, status=status.HTTP_200_OK)

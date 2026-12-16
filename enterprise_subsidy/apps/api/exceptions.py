@@ -4,6 +4,10 @@ Module to define API Exceptions that we return.
 from rest_framework import status
 from rest_framework.exceptions import APIException
 
+# The 422 message for a RedemptionIdempotencyKeyError. Fixed, so it doesn't identify the key's existing transaction,
+# which may be another learner's. The subsidy logs which transaction it was and why it was refused.
+IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE = "This idempotency_key can't be used. Retry with a new one."
+
 
 class ErrorCodes:
     """
@@ -89,3 +93,19 @@ class SplitPriceMismatchAPIException(SplitRedemptionAPIException):
         super().__init__(detail=detail)
         # Set after __init__: APIException turns every value in a dict ``detail`` into a string.
         self.detail['canonical_price_cents'] = canonical_price_cents
+
+
+class RedemptionInProgressAPIException(SubsidyAPIException):
+    """
+    Raised when a redemption of the requested enrollment is in progress: 409 ``redemption_in_progress``. The body
+    carries that redemption's serialized transaction as ``transaction`` (None if it has none yet), so the caller can
+    poll it.
+    """
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = 'A redemption of this content by this learner is in progress.'
+    default_code = ErrorCodes.REDEMPTION_IN_PROGRESS
+
+    def __init__(self, transaction_data, detail=None):
+        super().__init__(detail=detail)
+        # Set after __init__: APIException turns every value in a dict ``detail`` into a string.
+        self.detail['transaction'] = transaction_data

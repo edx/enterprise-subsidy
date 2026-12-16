@@ -116,6 +116,18 @@ class SplitRedemptionErrorSerializer(serializers.Serializer):  # pylint: disable
     code = serializers.CharField(help_text="A stable code to branch on, such as invalid_split_request.")
 
 
+class SplitRedemptionInProgressSerializer(SplitRedemptionErrorSerializer):  # pylint: disable=abstract-method
+    """Documents the body of a 409: the error envelope, plus the in-progress redemption's ``transaction``."""
+    transaction = TransactionAdminSerializer(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "The in-progress redemption's transaction (for a split, its leg 1), with split_funding, to poll until it "
+            "settles. Null when a split's leg 1 doesn't exist yet."
+        ),
+    )
+
+
 class SplitRedemptionValidationErrorSerializer(SplitRedemptionErrorSerializer):  # pylint: disable=abstract-method
     """Documents the body of a 422: the error envelope, plus ``canonical_price_cents`` with ``split_price_mismatch``."""
     canonical_price_cents = serializers.IntegerField(
@@ -130,7 +142,11 @@ SPLIT_REDEMPTION_RESPONSES = {
         TransactionAdminSerializer, description='Enrolled and charged: the leg-1 transaction.',
     ),
     status.HTTP_200_OK: OpenApiResponse(
-        TransactionAdminSerializer, description='A live redemption of this enrollment exists: its leg-1 transaction.',
+        TransactionAdminSerializer,
+        description=(
+            'A committed redemption of this enrollment exists: its transaction (for a split, its leg 1). split_funding '
+            'is null for a redemption from one subsidy.'
+        ),
     ),
     status.HTTP_202_ACCEPTED: OpenApiResponse(
         TransactionAdminSerializer, description='The enrollment outcome is not known yet: the leg-1 transaction.',
@@ -140,8 +156,11 @@ SPLIT_REDEMPTION_RESPONSES = {
         description='permission_denied: not an operator for the one customer that owns both subsidies.',
     ),
     status.HTTP_409_CONFLICT: OpenApiResponse(
-        SplitRedemptionErrorSerializer,
-        description='redemption_in_progress: another redemption of this content by this learner is pending.',
+        SplitRedemptionInProgressSerializer,
+        description=(
+            'redemption_in_progress: a redemption of this content by this learner is in progress; poll its '
+            'transaction.'
+        ),
     ),
     status.HTTP_422_UNPROCESSABLE_ENTITY: OpenApiResponse(
         SplitRedemptionValidationErrorSerializer,
@@ -154,7 +173,11 @@ SPLIT_REDEMPTION_RESPONSES = {
         SplitRedemptionErrorSerializer, description='ledger_lock_error: a leg\'s ledger is locked; retry.',
     ),
     status.HTTP_501_NOT_IMPLEMENTED: OpenApiResponse(
-        SplitRedemptionErrorSerializer, description='not_implemented: valid, but not executed yet (until ENT-12423).',
+        SplitRedemptionErrorSerializer,
+        description=(
+            'not_implemented: valid, and no redemption of this enrollment exists, but not executed yet (until '
+            'ENT-12423).'
+        ),
     ),
 }
 
