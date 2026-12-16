@@ -1,6 +1,6 @@
 """
-Tests for the split redemption endpoint, ``POST /api/v2/split-redemptions/`` (ENT-12422). Nothing may be written
-when a request is rejected.
+Tests for the split redemption endpoint, ``POST /api/v2/split-redemptions/``: validation (ENT-12422) and the duplicate
+guard (ENT-12426). Nothing may be written when a request is rejected or the guard returns an existing redemption.
 """
 import uuid
 from datetime import timedelta
@@ -14,7 +14,8 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from drf_spectacular.generators import SchemaGenerator
 from edx_rest_framework_extensions.auth.jwt.cookies import jwt_cookie_name
-from openedx_ledger.models import Ledger, Transaction, UnitChoices
+from openedx_ledger.models import Ledger, Transaction, TransactionStateChoices, UnitChoices
+from openedx_ledger.test_utils.factories import ReversalFactory, TransactionFactory
 from requests.exceptions import HTTPError
 from rest_framework import status
 from rest_framework.reverse import reverse
@@ -22,11 +23,14 @@ from rest_framework.reverse import reverse
 from enterprise_subsidy.apps.api.exceptions import ErrorCodes
 from enterprise_subsidy.apps.api.v1.tests.mixins import STATIC_ENTERPRISE_UUID, APITestMixin
 from enterprise_subsidy.apps.api.v2.serializers.split_redemptions import SPLIT_REDEMPTION_RESPONSES
+from enterprise_subsidy.apps.api.v2.serializers.transactions import TransactionAdminSerializer
 from enterprise_subsidy.apps.api.v2.views.split_redemption import SplitRedemptionCreate
 from enterprise_subsidy.apps.content_metadata.constants import ProductSources
 from enterprise_subsidy.apps.subsidy.constants import ENTERPRISE_SUBSIDY_OPERATOR_ROLE, SYSTEM_ENTERPRISE_OPERATOR_ROLE
 from enterprise_subsidy.apps.subsidy.tests.factories import SubsidyFactory
-from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentRecord
+from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentRecord, SplitEnrollmentStates
+from enterprise_subsidy.apps.transaction.split_redemption import ExistingRedemption
+from enterprise_subsidy.apps.transaction.tests.factories import SplitEnrollmentRecordFactory
 from test_utils.utils import MockResponse
 
 CONTENT_METADATA_API = 'enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi'
@@ -44,6 +48,11 @@ MIXED_CUSTOMERS = (
     f'they belong to different enterprise customers {sorted([STATIC_ENTERPRISE_UUID, OTHER_CUSTOMER_UUID])}'
 )
 MISSING_SUBSIDY = 'a subsidy does not exist'
+CREATED = TransactionStateChoices.CREATED
+PENDING = TransactionStateChoices.PENDING
+COMMITTED = TransactionStateChoices.COMMITTED
+FAILED = TransactionStateChoices.FAILED
+REVERSED = 'reversed'  # A committed transaction with a committed reversal.
 
 
 def _leg(index, **changes):
@@ -116,12 +125,12 @@ class SplitRedemptionCreateTests(APITestMixin):
     def _row_counts():
         return [model.objects.count() for model in (Transaction, Ledger, SplitEnrollmentRecord, SplitEnrollmentLeg)]
 
-    def _assert_error(self, response, status_code, code, detail_contains=''):
-        """Asserts the ``{"detail", "code"}`` error envelope."""
+    def _assert_error(self, response, status_code, code, detail_contains='', extra_keys=frozenset()):
+        """Asserts the ``{"detail", "code"}`` error envelope, plus ``extra_keys``."""
         assert response.status_code == status_code, response.content
         body = response.json()
         price_key = {'canonical_price_cents'} if code == ErrorCodes.SPLIT_PRICE_MISMATCH else set()
-        assert set(body) == {'detail', 'code'} | price_key, body
+        assert set(body) == {'detail', 'code'} | price_key | extra_keys, body
         assert body['code'] == code
         assert detail_contains in body['detail'], body['detail']
         return body
@@ -392,6 +401,147 @@ class SplitRedemptionCreateTests(APITestMixin):
             self._assert_validated(self._post(self._body()))
         assert 'Validated, but not executed yet' in logs.output[-1]
 
+    # The duplicate guard (ENT-12426): an existing redemption of the enrollment is returned, and nothing is written.
+
+    def make_redemption(self, subsidy, state, lms_user_id=LMS_USER_ID):
+        """A ledger transaction of the requested content in ``subsidy``. REVERSED adds a committed reversal."""
+        ledger_transaction = TransactionFactory(
+            ledger=subsidy.ledger, lms_user_id=lms_user_id, content_key=CONTENT_KEY,
+            state=COMMITTED if state == REVERSED else state,
+        )
+        if state == REVERSED:
+            ReversalFactory(transaction=ledger_transaction)
+        return ledger_transaction
+
+    def make_split(self, record_state, leg_states):
+        """A split of the requested enrollment, funded by the two subsidies; returns its leg transactions."""
+        record = SplitEnrollmentRecordFactory(
+            enterprise_customer_uuid=STATIC_ENTERPRISE_UUID, lms_user_id=LMS_USER_ID, content_key=CONTENT_KEY,
+            state=record_state, total_quantity=-PRICE,
+        )
+        legs = [
+            self.make_redemption(subsidy, state) for subsidy, state in zip((self.primary, self.secondary), leg_states)
+        ]
+        for leg_order, ledger_transaction in enumerate(legs, start=1):
+            record.legs.create(leg_order=leg_order, transaction=ledger_transaction)
+        return legs
+
+    def _assert_existing(self, response, status_code, ledger_transaction):
+        """Asserts the transaction in the ``TransactionAdminSerializer`` shape, as the body or, for a 409, in it."""
+        if status_code == status.HTTP_409_CONFLICT:
+            body = self._assert_error(
+                response, status_code, ErrorCodes.REDEMPTION_IN_PROGRESS, detail_contains=str(ledger_transaction.uuid),
+                extra_keys={'transaction'},
+            )
+            transaction_data = body['transaction']
+        else:
+            assert response.status_code == status_code, response.content
+            transaction_data = response.json()
+        assert set(transaction_data) == set(TransactionAdminSerializer.Meta.fields)
+        assert transaction_data['uuid'] == str(ledger_transaction.uuid)
+        return transaction_data
+
+    @ddt.data(
+        # The other request has created its transaction, but not enrolled yet.
+        {'state': CREATED},
+        # The other request is enrolling.
+        {'state': PENDING},
+    )
+    @ddt.unpack
+    def test_redemption_in_progress_is_409_with_its_transaction(self, state):
+        self.set_up_operator()
+        third_subsidy = SubsidyFactory(enterprise_customer_uuid=STATIC_ENTERPRISE_UUID)  # Any of the customer's.
+        in_progress = self.make_redemption(third_subsidy, state)
+
+        transaction_data = self._assert_existing(self._post(self._body()), status.HTTP_409_CONFLICT, in_progress)
+
+        assert transaction_data['state'] == state
+        assert transaction_data['split_funding'] is None
+
+    def test_committed_redemption_is_200_with_it(self):
+        self.set_up_operator()
+        committed = self.make_redemption(self.secondary, COMMITTED)
+
+        transaction_data = self._assert_existing(self._post(self._body()), status.HTTP_200_OK, committed)
+
+        assert transaction_data['split_funding'] is None
+
+    def test_committed_split_is_200_with_its_leg_1_on_every_replay(self):
+        """Replaying the request returns the same split, and writes nothing (``_post`` checks)."""
+        self.set_up_operator()
+        leg_1, leg_2 = self.make_split(SplitEnrollmentStates.COMMITTED, (COMMITTED, COMMITTED))
+
+        responses = [self._post(self._body()) for _ in range(2)]
+
+        transaction_data = self._assert_existing(responses[0], status.HTTP_200_OK, leg_1)
+        assert responses[1].json() == transaction_data
+        assert transaction_data['split_funding']['state'] == SplitEnrollmentStates.COMMITTED
+        assert [leg['transaction_uuid'] for leg in transaction_data['split_funding']['legs']] == [
+            str(leg_1.uuid), str(leg_2.uuid),
+        ]
+
+    @ddt.data(
+        # Leg 1 committed, but leg 2's commit failed: leg 2 is in progress.
+        {'record_state': SplitEnrollmentStates.PENDING, 'leg_states': (COMMITTED, PENDING)},
+        # Being refunded: both legs are still committed, but the split is no longer a done redemption.
+        {'record_state': SplitEnrollmentStates.REVERSING, 'leg_states': (COMMITTED, COMMITTED)},
+    )
+    @ddt.unpack
+    def test_split_in_progress_is_409_with_its_leg_1(self, record_state, leg_states):
+        """A split that isn't committed is in progress, and the split's leg 1 is returned."""
+        self.set_up_operator()
+        leg_1, _ = self.make_split(record_state, leg_states)
+
+        transaction_data = self._assert_existing(self._post(self._body()), status.HTTP_409_CONFLICT, leg_1)
+
+        assert transaction_data['split_funding']['state'] == record_state
+
+    def test_split_in_progress_without_leg_1_is_409_with_a_null_transaction(self):
+        """ENT-12423 returns a claim conflict with a split that has no legs yet the same way."""
+        self.set_up_operator()
+        with mock.patch(
+            'enterprise_subsidy.apps.api.v2.views.split_redemption.find_existing_redemption',
+            return_value=ExistingRedemption(None, in_progress=True),
+        ):
+            body = self._assert_error(
+                self._post(self._body()), status.HTTP_409_CONFLICT, ErrorCodes.REDEMPTION_IN_PROGRESS,
+                extra_keys={'transaction'},
+            )
+        assert body['transaction'] is None
+
+    @ddt.data(
+        # A redemption from one subsidy that failed.
+        {'set_up': lambda test: test.make_redemption(test.primary, FAILED)},
+        # A redemption from one subsidy that was refunded.
+        {'set_up': lambda test: test.make_redemption(test.primary, REVERSED)},
+        # A split that failed.
+        {'set_up': lambda test: test.make_split(SplitEnrollmentStates.FAILED, (FAILED, FAILED))},
+        # A split that was refunded.
+        {'set_up': lambda test: test.make_split(SplitEnrollmentStates.REVERSED, (REVERSED, REVERSED))},
+    )
+    @ddt.unpack
+    def test_failed_or_refunded_redemption_does_not_block_a_new_attempt(self, set_up):
+        self.set_up_operator()
+        set_up(self)
+
+        self._assert_validated(self._post(self._body()))
+
+    @ddt.data(
+        # Another learner's, in one of this customer's ledgers.
+        {'enterprise_customer_uuid': STATIC_ENTERPRISE_UUID, 'lms_user_id': LMS_USER_ID + 1},
+        # This learner's, in another customer's ledger.
+        {'enterprise_customer_uuid': OTHER_CUSTOMER_UUID, 'lms_user_id': LMS_USER_ID},
+    )
+    @ddt.unpack
+    def test_only_the_requesting_learners_redemptions_in_the_customers_ledgers_count(
+        self, enterprise_customer_uuid, lms_user_id,
+    ):
+        self.set_up_operator()
+        subsidy = SubsidyFactory(enterprise_customer_uuid=enterprise_customer_uuid)
+        self.make_redemption(subsidy, PENDING, lms_user_id=lms_user_id)
+
+        self._assert_validated(self._post(self._body()))
+
     # API schema (AC 7).
 
     def test_endpoint_is_documented_in_the_api_schema(self):
@@ -420,3 +570,12 @@ class SplitRedemptionCreateTests(APITestMixin):
             # Only a 422 can be a split_price_mismatch.
             is_unprocessable = status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
             assert ('canonical_price_cents' in response_schema['properties']) == is_unprocessable
+
+    def test_409_documents_the_in_progress_transaction(self):
+        schema = SchemaGenerator().get_schema(request=None, public=True)
+        response_ref = schema['paths']['/api/v2/split-redemptions/']['post']['responses']['409']
+        component = schema['components']['schemas'][
+            response_ref['content']['application/json']['schema']['$ref'].split('/')[-1]
+        ]
+        assert set(component['required']) == {'detail', 'code'}
+        assert 'transaction' in component['properties']

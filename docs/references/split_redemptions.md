@@ -6,15 +6,15 @@
 executes the split. The view is `SplitRedemptionCreate` in `apps/api/v2/views/split_redemption.py`; its contract
 (request serializer, error envelope and documented responses) is in `apps/api/v2/serializers/split_redemptions.py`.
 
-- **ENT-12422 (built):** route, authorization, validation and error codes. Nothing is written yet. A request that
-  passes every check gets **501** `not_implemented`.
-- **ENT-12426 (next):** the guard (an existing or in-flight redemption returns 200 or 409 `redemption_in_progress`)
-  and the claim (the live `SplitEnrollmentRecord`).
-- **ENT-12423 (next):** create both legs, enroll once with leg 1's id, commit; returns 201 or 202. It replaces
-  `SplitRedemptionCreate._redeem()` and receives a `ValidatedSplitRedemption`.
+- **ENT-12422 (built):** route, authorization, validation and error codes.
+- **ENT-12426 (built):** the guard, wired into the endpoint: an existing or in-flight redemption of the enrollment is
+  returned with 200 or 409 `redemption_in_progress`. The claim is built but **not called** by the endpoint. Nothing
+  is written yet: a valid request with no existing redemption gets **501** `not_implemented`.
+- **ENT-12423 (next):** claim, create both legs, enroll once with leg 1's id, commit; returns 201 or 202. It extends
+  `SplitRedemptionCreate._redeem()`, which receives a `ValidatedSplitRedemption`.
 
-The API schema already documents 200, 201, 202 and 409, but until ENT-12426 and ENT-12423 ship the endpoint returns
-only errors and 501. Don't tell enterprise-access it works before then.
+The API schema already documents 201 and 202, but until ENT-12423 ships a valid request gets 200, 409 or 501. Don't
+tell enterprise-access it works before then.
 
 ## Request
 `lms_user_id`, `content_key`, optional `metadata` (copied to each leg) and `legs`: exactly two
@@ -36,7 +36,64 @@ reads `code` from the response's `detail`). Only the 422 schema documents `canon
 | 6 | Both subsidies are active | 422 `inactive_subsidy_creation_error` |
 | 7 | The legs sum to `Subsidy.price_for_content()` | 422 `split_price_mismatch`, with `canonical_price_cents` |
 
-`split_leg_balance_exceeded` and `redemption_in_progress` are defined in `ErrorCodes` for ENT-12423 and ENT-12426.
+`split_leg_balance_exceeded` is defined in `ErrorCodes` for ENT-12423.
+
+## Guard and claim (ENT-12426, spec KD-15)
+A split is identified by its enrollment, (customer, learner, content key); the request has no idempotency key. Both
+steps live in `apps/transaction/split_redemption.py`.
+
+**Guard (step 2), `find_existing_redemption()`, wired.** Runs after validation. It looks in every ledger of the
+customer (soft-deleted subsidies included) for this learner's transactions of exactly this `content_key`:
+
+| Found (the oldest wins) | Response |
+|---|---|
+| a `created` or `pending` transaction (wins over a committed one) | 409 `redemption_in_progress`, `{"detail", "code", "transaction"}` |
+| else a `committed` leg of a split that isn't `committed` (`pending` or `reversing`) | 409 `redemption_in_progress`, as above |
+| else a `committed` one without a committed reversal | 200, the transaction as the body |
+| only `failed` ones, reversed ones, or none | no hit: the request goes on (today, 501) |
+
+The transaction is serialized with `TransactionAdminSerializer`, so it has `split_funding` (`null` for a redemption
+from one subsidy). A split leg is returned as its split's **leg 1**, the transaction edx-enterprise's enrollment names;
+if leg 1 can't be found or isn't the same learner's, the leg found is returned and an error is logged. "Live" is
+`reconciliation.LIVE_TRANSACTION`, the query form of `is_transaction_reversed()`. Nothing is written, so replaying a
+request returns the same redemption with no new rows.
+
+**Claim (step 3), `claim_split_enrollment(redemption)`, not wired.** Inserts a `pending`, live record with
+`planned_legs` and `total_quantity`, and returns a `SplitClaim`:
+
+- `SplitClaim(record)`, `created` True: the new record. ENT-12423 then creates the legs.
+- `SplitClaim(live_record, existing)`, `created` False: a live split already holds the enrollment and nothing was
+  written. Return `existing` with `SplitRedemptionCreate._existing_redemption_response()`: 200 with leg 1 if the split
+  is `committed`, else 409. `existing.transaction` is None (409 with `"transaction": null`) while the split has no
+  leg 1; enterprise-access maps that to 429 (ENT-12440, "409 without transaction").
+
+A `failed` or `reversed` record has `is_live` NULL, so a new claim for its enrollment succeeds. The endpoint doesn't
+claim yet because, without ENT-12423's later steps, every valid request would leave a `pending` live record that
+answers the learner's retries with 409 until reconciliation fails it.
+
+## Gotchas (guard and claim)
+- **A reversing split is in progress, not done.** Its legs stay committed until the refund cascade reverses them, so
+  both steps read the split record's state: only a `committed` split gets 200; `pending` and `reversing` get 409.
+- **`planned_legs` quantities carry the ledger sign:** negative cents, the opposite of the request's positive
+  `quantity`, so they sum to `total_quantity` and equal each leg transaction's `quantity`.
+- **Only a `unique_live_split` violation is handled.** The insert runs in its own `transaction.atomic()` savepoint, so
+  an outer transaction survives it. MySQL names the constraint in the message
+  (`... for key 'transaction_splitenrollmentrecord.unique_live_split'`); SQLite names only its columns, so
+  `is_unique_live_split_violation()` matches that column list exactly. Any other `IntegrityError` is raised.
+- **If the conflicting split ends before it is read,** the enrollment is free, so the claim tries once more.
+- **Call the claim outside any outer transaction**, as the ledger writes after it require anyway. Inside one it still
+  works under READ COMMITTED, Django's MySQL default. In a REPEATABLE READ transaction, the plain read after a conflict
+  can miss the other request's record, so a locking read follows it. It is only the fallback: each conflict keeps a
+  shared lock on the live record, so simultaneous conflicts that all lock it deadlock (MySQL error 1213).
+- **Content keys match case-insensitively on MySQL** (the column's collation), in both the guard's query and the
+  `unique_live_split` constraint, and exactly on SQLite. Reconciliation's duplicate rule matches exactly, in Python.
+- **The guard runs after every check,** as KD-15 orders the steps. So a replay of a committed redemption gets 422
+  `split_price_mismatch` if the price has changed since, or `inactive_subsidy_creation_error` if a subsidy has expired,
+  not the 200. Nothing is charged, and a request re-planned with the new price finds the redemption.
+- **The 409 nests the transaction** under `transaction`, next to the error envelope, the way `split_price_mismatch`
+  adds `canonical_price_cents`. The 200 body is the transaction itself.
+- **`split_funding` must not reach learners.** This is an operator endpoint; enterprise-access must return only the
+  transaction's own fields to the learner portal (KD-14).
 
 ## Gotchas
 - **The body is checked before authorization.** The customer to authorize against comes from the legs, so a
