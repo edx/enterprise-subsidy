@@ -999,6 +999,86 @@ class TransactionAdminCreateViewTests(APITestBase):
         # Only the admin list (GET) adds split_funding; the create response keeps the base shape.
         assert 'split_funding' not in response_data
 
+    @mock.patch('enterprise_subsidy.apps.subsidy.models.is_geag_fulfillment', return_value=False)
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.enterprise_client")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.price_for_content", return_value=1000)
+    @mock.patch("enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi.get_content_summary")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.lms_user_client")
+    @ddt.data(
+        # No key: the second request creates, charges and enrolls a new transaction.
+        {
+            'extra_request_data': {},
+            'expected_status': status.HTTP_201_CREATED,
+            'expected_body': {'state': TransactionStateChoices.COMMITTED},
+            'expected_new_transaction_count': 1,
+        },
+        # The reversed transaction's key: the second request is refused, and nothing is created, charged or enrolled.
+        {
+            'extra_request_data': {'idempotency_key': 'my-idempotency-key'},
+            'expected_status': status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'expected_body': {
+                'detail': (
+                    'Transaction {reversed_uuid} for this idempotency_key was reversed and cannot be redeemed again. '
+                    'Retry with a new idempotency_key.'
+                ),
+                'code': ErrorCodes.TRANSACTION_CREATION_ERROR,
+            },
+            'expected_new_transaction_count': 0,
+        },
+    )
+    @ddt.unpack
+    def test_operator_creation_again_after_reversal(
+        self,
+        mock_lms_user_client,
+        mock_get_content_summary,
+        mock_price_for_content,  # pylint: disable=unused-argument
+        mock_enterprise_client,
+        mock_is_geag_fulfillment,  # pylint: disable=unused-argument
+        extra_request_data,
+        expected_status,
+        expected_body,
+        expected_new_transaction_count,
+    ):
+        """
+        Create, reverse, then send the same create request again. The reversed transaction is never committed or
+        enrolled again.
+        """
+        self.set_up_operator()
+        mock_lms_user_client.return_value.best_effort_user_data.return_value = {'email': self.lms_user_email}
+        mock_get_content_summary.return_value = {
+            'content_key': self.content_key_1, 'source': 'edX', 'geag_variant_id': None,
+        }
+        mock_enterprise_client.enroll.return_value = 'my-fulfillment-id'
+        url = reverse("api:v2:transaction-admin-list-create", args=[self.subsidy_1.uuid])
+        request_data = {
+            'lms_user_id': STATIC_LMS_USER_ID,
+            'content_key': self.content_key_1,
+            'subsidy_access_policy_uuid': self.subsidy_access_policy_1_uuid,
+            **extra_request_data,
+        }
+        starting_balance = self.subsidy_1.current_balance()
+
+        first_response = self.client.post(url, request_data)
+        assert first_response.status_code == status.HTTP_201_CREATED
+        reversed_transaction = Transaction.objects.get(uuid=first_response.json()['uuid'])
+        ReversalFactory(transaction=reversed_transaction, quantity=1000)
+        assert self.subsidy_1.current_balance() == starting_balance
+        transaction_count = Transaction.objects.count()
+
+        second_response = self.client.post(url, request_data)
+
+        assert second_response.status_code == expected_status
+        response_data = second_response.json()
+        assert {key: response_data[key] for key in expected_body} == {
+            key: value.format(reversed_uuid=reversed_transaction.uuid) for key, value in expected_body.items()
+        }
+        assert Transaction.objects.count() == transaction_count + expected_new_transaction_count
+        assert self.subsidy_1.current_balance() == starting_balance - 1000 * expected_new_transaction_count
+        assert mock_enterprise_client.enroll.call_count == 1 + expected_new_transaction_count
+        reversed_transaction.refresh_from_db()
+        assert reversed_transaction.state == TransactionStateChoices.COMMITTED
+        assert reversed_transaction.get_reversal() is not None
+
 
 @ddt.ddt
 class TransactionAdminExportViewTests(APITestMixin):

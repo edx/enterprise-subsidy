@@ -8,6 +8,7 @@ Some defintions:
       USD or "seats"), stored in a ledger, which may be applied toward the cost of some content.
 * `redemption`: The act of redeeming stored value for content.
 """
+import hashlib
 import logging
 from datetime import datetime, timezone
 from unittest import mock
@@ -57,6 +58,14 @@ class PriceValidationError(ValidationError):
     """
     Raised in cases related to requested prices, when the requested price
     fails our validation checks.
+    """
+
+
+class ReversedTransactionRedemptionError(Exception):
+    """
+    Raised when a redemption's idempotency key leads to a transaction that has been reversed (refunded).
+
+    A reversed transaction is final: committing it again would enroll the learner without charging the subsidy.
     """
 
 
@@ -497,6 +506,8 @@ class Subsidy(TimeStampedModel):
         Raises:
             openedx_ledger.models.LedgerLockAttemptFailed:
                 Raises this if there's another attempt in process to add a transaction to this Ledger.
+            ReversedTransactionRedemptionError:
+                Raises this if the idempotency key leads to a reversed transaction, which is left untouched.
             Exception:
                 All other exceptions raised during the creation of an enrollment.  This should have already triggered
                 the rollback of a pending transaction.
@@ -597,18 +608,17 @@ class Subsidy(TimeStampedModel):
                 Raises this if there's another attempt in process to add a transaction to this Ledger.
             openedx_ledger.api.LedgerBalanceExceeded:
                 Raises this if the transaction would cause the balance of the ledger to become negative.
+            ReversedTransactionRedemptionError:
+                Raises this, before any state change or enrollment, if the idempotency key leads to a reversed
+                transaction.
             Exception:
                 All other exceptions raised during the creation of an enrollment.  This should have already triggered
                 the rollback of a pending transaction.
         """
         quantity = -1 * content_price
         if not idempotency_key:
-            idempotency_key = create_idempotency_key_for_transaction(
-                self.ledger,
-                quantity,
-                lms_user_id=lms_user_id,
-                content_key=content_key,
-                subsidy_access_policy_uuid=subsidy_access_policy_uuid,
+            idempotency_key = self._redemption_idempotency_key(
+                quantity, lms_user_id, content_key, subsidy_access_policy_uuid,
             )
         tx_metadata = metadata or {}
         ledger_transaction = self.create_transaction(
@@ -623,6 +633,15 @@ class Subsidy(TimeStampedModel):
             subsidy_access_policy_uuid=subsidy_access_policy_uuid,
             **tx_metadata,
         )
+        if ledger_transaction.get_reversal():
+            # The ledger returns the existing transaction for a known key. Never commit a reversed one again.
+            logger.warning(
+                f'Refusing to redeem reversed transaction {ledger_transaction.uuid} again in subsidy {self.uuid}.'
+            )
+            raise ReversedTransactionRedemptionError(
+                f'Transaction {ledger_transaction.uuid} for this idempotency_key was reversed and cannot be '
+                'redeemed again. Retry with a new idempotency_key.'
+            )
 
         # Progress the transaction to a pending state to indicate that we're now attempting enrollment.
         ledger_transaction.state = TransactionStateChoices.PENDING
@@ -660,6 +679,33 @@ class Subsidy(TimeStampedModel):
             raise exc
 
         return ledger_transaction
+
+    def _redemption_idempotency_key(self, quantity, lms_user_id, content_key, subsidy_access_policy_uuid):
+        """
+        Generate the idempotency key of a redemption whose caller sent none.
+
+        The key is derived from the ledger, quantity, learner, content and policy, so a retry after a failed attempt
+        gets the failed transaction back and retries it. It also covers the learner's reversed (refunded) redemptions
+        of the content in this ledger, so the first attempt after a reversal gets a new transaction instead of the
+        reversed one. With no reversals the key is the one openedx-ledger generates, as before.
+        """
+        idempotency_key = create_idempotency_key_for_transaction(
+            self.ledger,
+            quantity,
+            lms_user_id=lms_user_id,
+            content_key=content_key,
+            subsidy_access_policy_uuid=subsidy_access_policy_uuid,
+        )
+        reversed_uuids = sorted(
+            str(tx_uuid) for tx_uuid in self.transactions_for_learner_and_content(lms_user_id, content_key).filter(
+                reversal__isnull=False,
+            ).values_list('uuid', flat=True)
+        )
+        if reversed_uuids:
+            # openedx-ledger's helper hashes only the learner, content and policy, so hash the reversals in here.
+            reversals_hash = hashlib.sha256(','.join(reversed_uuids).encode()).hexdigest()
+            idempotency_key = f'{idempotency_key}-{reversals_hash}'
+        return idempotency_key
 
     def validate_requested_price(self, content_key, requested_price_cents, canonical_price_cents):
         """

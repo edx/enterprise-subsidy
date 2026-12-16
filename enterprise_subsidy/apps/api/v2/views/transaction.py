@@ -39,7 +39,12 @@ from enterprise_subsidy.apps.subsidy.constants import (
     PERMISSION_CAN_READ_ALL_TRANSACTIONS,
     PERMISSION_CAN_READ_TRANSACTIONS
 )
-from enterprise_subsidy.apps.subsidy.models import ContentNotFoundForCustomerException, PriceValidationError, Subsidy
+from enterprise_subsidy.apps.subsidy.models import (
+    ContentNotFoundForCustomerException,
+    PriceValidationError,
+    ReversedTransactionRedemptionError,
+    Subsidy
+)
 
 logger = logging.getLogger(__name__)
 
@@ -258,7 +263,7 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
                 detail=str(exc),
                 code=ErrorCodes.FULFILLMENT_ERROR,
             )
-        except TransactionCreationError as exc:
+        except (ReversedTransactionRedemptionError, TransactionCreationError) as exc:
             raise TransactionCreationAPIException(detail=str(exc))
 
 
