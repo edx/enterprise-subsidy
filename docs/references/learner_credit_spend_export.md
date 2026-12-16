@@ -28,7 +28,27 @@ calls this endpoint with its own operator credentials.
 | 405 | Any method other than GET, including HEAD (DRF would otherwise run the whole export for it). |
 
 Columns: Learner Email, Learner ID, Course Title, Course Key, Date Spent (UTC), Course Start Date (UTC), Amount
-Spent, Unit, Status (`Spent` / `Refunded`), Policy UUID.
+Spent, Unit, Status (`Spent` / `Refunded`), Policy UUID, Split Funded (`Yes` / `No`), Total Price, Split Record UUID.
+New columns go at the end, so existing columns keep their position for anyone parsing the file.
+
+## Split-funded enrollments
+**ENT-12450**, spec OQ-24 (Data asked for "Split funded", "Total price" and `split_record_uuid`; the headers follow
+this file's Title Case). A split-funded enrollment (see `split_enrollment_records.md`) stays one row per leg: each leg
+is a transaction in its own subsidy, so each subsidy's report has only its own leg's row, with that leg's Amount Spent,
+Policy UUID and Status.
+
+| Column | Single-budget row | Split leg row |
+|---|---|---|
+| Split Funded | `No` | `Yes` |
+| Total Price | Same as its Amount Spent | The split record's `total_quantity`, formatted like Amount Spent (both legs show the same total) |
+| Split Record UUID | Blank | The `SplitEnrollmentRecord` uuid. Both legs' rows show it, which is how to pair them |
+
+- **Total Price is the record's total, not the sum of the rows.** It isn't reduced when a leg is refunded: a refunded
+  leg's row says `Refunded` and keeps its split's columns. Sum Amount Spent, not Total Price, for spend totals.
+- **Another customer's split is never shown.** As for `split_funding` on the admin list, if the split record's
+  `enterprise_customer_uuid` isn't the row's subsidy's customer, the row is exported as single-budget spend and an
+  error is logged. Nothing in the database enforces that they match.
+- enterprise-access streams this file through unchanged, so it needs no change for new columns.
 
 ## Gotchas
 
@@ -50,8 +70,11 @@ Spent, Unit, Status (`Spent` / `Refunded`), Policy UUID.
 - **Dates:** on Python 3.11+, Django's `parse_datetime('2024-01-10')` returns midnight rather than `None`, so
   hand-rolled "date means end of day" parsing silently breaks. Use `DateFilter` with `lookup_expr='date__lte'`
   instead.
-- **Streaming and query count:** rows are produced from `queryset.iterator()` through `StreamingHttpResponse`, with
-  `select_related('ledger', 'reversal')`. The query count is constant in the number of rows (there's a test).
+- **Streaming and query count:** rows are produced from `queryset.iterator()` through `StreamingHttpResponse`. The
+  view's queryset goes through `optimize_spend_report_queryset()` in `csv_exports.py`, which joins everything a row
+  reads (ledger and subsidy, reversal, split leg and record). Use `select_related`, not `prefetch_related`, for new
+  row data: on Django 5, `iterator()` without a `chunk_size` raises `ValueError` on a queryset with prefetches. The
+  query count is constant in the number of rows, including split legs (there are tests).
   Note that on MySQL this does **not** avoid buffering the result set: the driver reads the whole result before
   Django yields the first row, so `iterator()` bounds the *model instances* held at once, not the raw rows. What
   streaming buys here is a response that starts before the CSV is fully rendered, not constant memory. A subsidy
