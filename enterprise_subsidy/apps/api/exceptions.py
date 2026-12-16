@@ -4,6 +4,10 @@ Module to define API Exceptions that we return.
 from rest_framework import status
 from rest_framework.exceptions import APIException
 
+# The 422 message for a RedemptionIdempotencyKeyError. Fixed, so it doesn't identify the key's existing transaction,
+# which may be another learner's. The subsidy logs which transaction it was and why it was refused.
+IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE = "This idempotency_key can't be used. Retry with a new one."
+
 
 class ErrorCodes:
     """

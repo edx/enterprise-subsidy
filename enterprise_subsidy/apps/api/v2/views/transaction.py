@@ -19,7 +19,11 @@ from rest_framework.exceptions import APIException, NotFound, ParseError, Permis
 from rest_framework.renderers import BaseRenderer, JSONRenderer
 
 from enterprise_subsidy.apps.api.csv_exports import iter_spend_report_csv
-from enterprise_subsidy.apps.api.exceptions import ErrorCodes, TransactionCreationAPIException
+from enterprise_subsidy.apps.api.exceptions import (
+    IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE,
+    ErrorCodes,
+    TransactionCreationAPIException
+)
 from enterprise_subsidy.apps.api.filters import TransactionAdminFilterSet, TransactionExportFilterSet
 from enterprise_subsidy.apps.api.paginators import TransactionListPaginator
 from enterprise_subsidy.apps.api.utils import get_subsidy_customer_uuid_from_view
@@ -39,7 +43,12 @@ from enterprise_subsidy.apps.subsidy.constants import (
     PERMISSION_CAN_READ_ALL_TRANSACTIONS,
     PERMISSION_CAN_READ_TRANSACTIONS
 )
-from enterprise_subsidy.apps.subsidy.models import ContentNotFoundForCustomerException, PriceValidationError, Subsidy
+from enterprise_subsidy.apps.subsidy.models import (
+    ContentNotFoundForCustomerException,
+    PriceValidationError,
+    RedemptionIdempotencyKeyError,
+    Subsidy
+)
 
 logger = logging.getLogger(__name__)
 
@@ -258,8 +267,11 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
                 detail=str(exc),
                 code=ErrorCodes.FULFILLMENT_ERROR,
             )
+        except RedemptionIdempotencyKeyError as exc:
+            raise TransactionCreationAPIException(detail=IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE) from exc
         except TransactionCreationError as exc:
-            raise TransactionCreationAPIException(detail=str(exc))
+            # Wraps any other exception, whose text can hold internal details. The serializer has already logged it.
+            raise TransactionCreationAPIException() from exc
 
 
 @extend_schema(

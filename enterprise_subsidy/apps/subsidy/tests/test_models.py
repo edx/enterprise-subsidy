@@ -14,8 +14,10 @@ from openedx_ledger.models import Transaction, TransactionStateChoices
 from openedx_ledger.test_utils.factories import (
     ExternalFulfillmentProviderFactory,
     ExternalTransactionReferenceFactory,
+    ReversalFactory,
     TransactionFactory
 )
+from openedx_ledger.utils import create_idempotency_key_for_transaction
 from requests.exceptions import HTTPError
 from rest_framework import status
 
@@ -24,8 +26,15 @@ from enterprise_subsidy.apps.fulfillment.api import InvalidFulfillmentMetadataEx
 from enterprise_subsidy.apps.fulfillment.exceptions import IncompleteContentMetadataException
 from test_utils.utils import MockResponse
 
-from ..models import ContentNotFoundForCustomerException, PriceValidationError, Subsidy
+from ..models import (
+    ContentNotFoundForCustomerException,
+    OtherRedemptionIdempotencyKeyError,
+    PriceValidationError,
+    ReversedTransactionRedemptionError,
+    Subsidy
+)
 from .factories import SubsidyFactory
+from .mixins import CONTENT_KEY, LMS_USER_ID, PRICE, STARTING_BALANCE, RedemptionTestMixin
 
 
 @ddt.ddt
@@ -631,6 +640,182 @@ class SubsidyModelRedemptionTestCase(TestCase):
         # The meat of what's being tested: Did we attempt to cancel the external fulfillment?
         assert mock_cancel_fulfillment.called
         assert mock_cancel_fulfillment.call_args.args[0].external_reference_id == mock_fulfillment_order_uuid
+
+
+@ddt.ddt
+class SubsidyRedemptionAfterReversalTestCase(RedemptionTestMixin, TestCase):
+    """
+    A redemption after a refund (reversal) charges the subsidy again and never re-commits the reversed transaction.
+    """
+
+    def _reverse(self, transaction, **kwargs):
+        return ReversalFactory.create(transaction=transaction, quantity=-transaction.quantity, **kwargs)
+
+    def _base_key(self):
+        """
+        The key ``_create_redemption()`` generated before ENT-12581, and still generates without reversals.
+        """
+        return create_idempotency_key_for_transaction(
+            self.subsidy.ledger,
+            -PRICE,
+            lms_user_id=LMS_USER_ID,
+            content_key=CONTENT_KEY,
+            subsidy_access_policy_uuid=self.policy_uuid,
+        )
+
+    def test_redeem_without_key_after_reversal_creates_and_charges_a_new_transaction(self):
+        """
+        Redeem without a key, reverse, redeem without a key: each new attempt gets a new transaction and charges the
+        subsidy again. The reversed transactions stay committed with their reversals and are never enrolled again.
+        """
+        redeemed = []
+        for attempt in range(3):
+            transaction, created = self._redeem()
+
+            self.assertTrue(created)
+            self.assertNotIn(transaction.uuid, [tx.uuid for tx in redeemed])
+            self.assertEqual(transaction.state, TransactionStateChoices.COMMITTED)
+            self.assertIsNone(transaction.get_reversal())
+            self.assertEqual(self.subsidy.current_balance(), STARTING_BALANCE - PRICE)
+            self.assertEqual(self.mock_enterprise_client.enroll.call_count, attempt + 1)
+            self.mock_enterprise_client.enroll.assert_called_with(LMS_USER_ID, CONTENT_KEY, transaction)
+
+            redeemed.append(transaction)
+            self._reverse(transaction)
+            self.assertEqual(self.subsidy.current_balance(), STARTING_BALANCE)
+
+        self.assertEqual(redeemed[0].idempotency_key, self._base_key())
+        self.assertEqual(len({tx.idempotency_key for tx in redeemed}), 3)
+        for transaction in redeemed:
+            transaction.refresh_from_db()
+            self.assertEqual(transaction.state, TransactionStateChoices.COMMITTED)
+            self.assertIsNotNone(transaction.get_reversal())
+
+    def test_retry_after_failure_following_a_reversal_reuses_the_failed_transaction(self):
+        """
+        After a reversal, the new attempt's key is still stable: a retry after an enroll error picks up the failed
+        transaction, as it does without reversals.
+        """
+        reversed_transaction, _ = self._redeem()
+        self._reverse(reversed_transaction)
+
+        self.mock_enterprise_client.enroll.side_effect = self._enroll_raises(
+            HTTPError(response=MockResponse(None, status.HTTP_500_INTERNAL_SERVER_ERROR)),
+        )
+        with self.assertRaises(HTTPError):
+            self._redeem()
+        failed_transaction = self._learner_transactions().get(state=TransactionStateChoices.FAILED)
+        self.assertNotEqual(failed_transaction.uuid, reversed_transaction.uuid)
+
+        self.mock_enterprise_client.enroll.side_effect = self._enroll_succeeds
+        transaction, created = self._redeem()
+
+        self.assertTrue(created)
+        self.assertEqual(transaction.uuid, failed_transaction.uuid)
+        self.assertEqual(transaction.state, TransactionStateChoices.COMMITTED)
+        self.assertEqual(self.subsidy.current_balance(), STARTING_BALANCE - PRICE)
+        self.assertEqual(self.mock_enterprise_client.enroll.call_count, 3)
+
+    def test_key_ignores_reversals_of_other_learners_and_content(self):
+        """
+        Only the learner's reversed redemptions of this content change the generated key, so every other redemption
+        keeps the key it had before ENT-12581.
+        """
+        for lms_user_id, content_key in [(LMS_USER_ID + 1, CONTENT_KEY), (LMS_USER_ID, 'other-key')]:
+            other_transaction = TransactionFactory.create(
+                ledger=self.subsidy.ledger, lms_user_id=lms_user_id, content_key=content_key, quantity=-PRICE,
+            )
+            self._reverse(other_transaction)
+
+        transaction, created = self._redeem()
+
+        self.assertTrue(created)
+        self.assertEqual(transaction.idempotency_key, self._base_key())
+
+    def test_caller_key_after_reversal_is_used_as_is(self):
+        """
+        A caller's key is used unchanged, as before ENT-12581. enterprise-access sends a new key after a reversal,
+        which redeems again.
+        """
+        reversed_transaction, _ = self._redeem(idempotency_key='first-caller-key')
+        self._reverse(reversed_transaction)
+
+        transaction, created = self._redeem(idempotency_key='second-caller-key')
+
+        self.assertTrue(created)
+        self.assertNotEqual(transaction.uuid, reversed_transaction.uuid)
+        self.assertEqual(transaction.idempotency_key, 'second-caller-key')
+        self.assertEqual(transaction.state, TransactionStateChoices.COMMITTED)
+        self.assertEqual(self.subsidy.current_balance(), STARTING_BALANCE - PRICE)
+        self.assertEqual(self.mock_enterprise_client.enroll.call_count, 2)
+
+    @ddt.data(
+        # A caller reuses the key of its own redemption, which has since been reversed.
+        {'caller_key': 'caller-idempotency-key'},
+        # No caller key: the generated key leads to the transaction, because it was reversed after the key was made.
+        {'caller_key': None},
+    )
+    @ddt.unpack
+    def test_reversed_transaction_is_refused_not_recommitted(self, caller_key):
+        """
+        If the idempotency key leads to a reversed transaction, redeem() raises instead of re-committing it: no
+        state change, no enrollment, no charge, no new transaction.
+        """
+        reversed_transaction, _ = self._redeem(idempotency_key=caller_key)
+        self._reverse(reversed_transaction)
+        # The key generated just before the reversal was written. Not used when the caller sends a key.
+        self._patch(
+            'enterprise_subsidy.apps.subsidy.models.Subsidy._redemption_idempotency_key',
+            return_value=reversed_transaction.idempotency_key,
+        )
+        modified = Transaction.objects.get(uuid=reversed_transaction.uuid).modified
+
+        with self.assertRaisesRegex(ReversedTransactionRedemptionError, str(reversed_transaction.uuid)):
+            self._redeem(idempotency_key=caller_key)
+
+        self.assertEqual(self.mock_enterprise_client.enroll.call_count, 1)
+        self.assertEqual(self.subsidy.current_balance(), STARTING_BALANCE)
+        transaction = self._learner_transactions().get()
+        self.assertEqual(transaction.uuid, reversed_transaction.uuid)
+        self.assertEqual(transaction.state, TransactionStateChoices.COMMITTED)
+        self.assertEqual(transaction.modified, modified)
+
+    @ddt.data(
+        # Another learner's failed transaction, which the key alone would retry.
+        {'owner': {'lms_user_id': LMS_USER_ID + 1}, 'state': TransactionStateChoices.FAILED},
+        # Another learner's committed transaction.
+        {'owner': {'lms_user_id': LMS_USER_ID + 1}, 'state': TransactionStateChoices.COMMITTED},
+        # This learner's failed transaction for other content.
+        {'owner': {'content_key': 'course-v1:edX+Other+2026'}, 'state': TransactionStateChoices.FAILED},
+        # This learner's committed transaction for other content.
+        {'owner': {'content_key': 'course-v1:edX+Other+2026'}, 'state': TransactionStateChoices.COMMITTED},
+    )
+    @ddt.unpack
+    def test_key_of_another_learners_or_contents_transaction_is_refused(self, owner, state):
+        """
+        A caller key that leads to another learner's transaction, or to one for other content, is refused whatever
+        that transaction's state: no state change, no enrollment, no new transaction.
+        """
+        other_transaction = TransactionFactory.create(**{
+            'ledger': self.subsidy.ledger,
+            'idempotency_key': 'shared-caller-key',
+            'quantity': -PRICE,
+            'state': state,
+            'lms_user_id': LMS_USER_ID,
+            'content_key': CONTENT_KEY,
+            **owner,
+        })
+        modified = Transaction.objects.get(uuid=other_transaction.uuid).modified
+        transaction_count = Transaction.objects.count()
+
+        with self.assertRaisesRegex(OtherRedemptionIdempotencyKeyError, str(other_transaction.uuid)):
+            self._redeem(idempotency_key='shared-caller-key')
+
+        self.mock_enterprise_client.enroll.assert_not_called()
+        transaction = Transaction.objects.get(uuid=other_transaction.uuid)
+        self.assertEqual(transaction.state, state)
+        self.assertEqual(transaction.modified, modified)
+        self.assertEqual(Transaction.objects.count(), transaction_count)
 
 
 class SubsidyManagerTestCase(TestCase):

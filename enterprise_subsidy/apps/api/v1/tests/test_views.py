@@ -17,6 +17,7 @@ from openedx_ledger.test_utils.factories import (
     AdjustmentFactory,
     ExternalFulfillmentProviderFactory,
     ExternalTransactionReferenceFactory,
+    ReversalFactory,
     TransactionFactory
 )
 from requests.exceptions import HTTPError
@@ -1553,6 +1554,200 @@ class TransactionViewSetTests(APITestBase):
         assert 400 <= response.status_code < 500
         # Just make sure there's any parseable json which is likely to contain an explanation of the error.
         assert response.json()
+
+    @ddt.data(
+        # Longer than the ledger's 255-character column.
+        {'idempotency_key': 'x' * 256},
+        # Not a string.
+        {'idempotency_key': 123},
+        {'idempotency_key': ['a-key']},
+    )
+    @ddt.unpack
+    def test_create_invalid_idempotency_key(self, idempotency_key):
+        """
+        Test create Transaction, 400 response when the idempotency_key isn't a string of at most 255 characters.
+        """
+        self.set_up_operator()
+        post_data = {
+            "subsidy_uuid": str(self.subsidy_1.uuid),
+            "lms_user_id": 1234,
+            "content_key": "course-v1:edX-test-course",
+            "subsidy_access_policy_uuid": str(uuid.uuid4()),
+            "idempotency_key": idempotency_key,
+        }
+        response = self.client.post(reverse("api:v1:transaction-list"), post_data, format='json')
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json() == {"Error": "idempotency_key must be a string of at most 255 characters."}
+
+    @mock.patch('enterprise_subsidy.apps.subsidy.models.is_geag_fulfillment', return_value=False)
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.enterprise_client")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.price_for_content", return_value=1000)
+    @mock.patch("enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi.get_content_summary")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.lms_user_client")
+    @ddt.data(
+        # No key: the second request creates, charges and enrolls a new transaction.
+        {
+            'extra_post_data': {},
+            'expected_status': status.HTTP_201_CREATED,
+            'expected_body': {'state': TransactionStateChoices.COMMITTED},
+            'expected_new_transaction_count': 1,
+        },
+        # The reversed transaction's key: the second request is refused, and nothing is created, charged or enrolled.
+        {
+            'extra_post_data': {'idempotency_key': 'caller-idempotency-key'},
+            'expected_status': status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'expected_body': {'Error': "This idempotency_key can't be used. Retry with a new one."},
+            'expected_new_transaction_count': 0,
+        },
+    )
+    @ddt.unpack
+    def test_create_again_after_reversal(
+        self,
+        mock_lms_user_client,
+        mock_get_content_summary,
+        mock_price_for_content,  # pylint: disable=unused-argument
+        mock_enterprise_client,
+        mock_is_geag_fulfillment,  # pylint: disable=unused-argument
+        extra_post_data,
+        expected_status,
+        expected_body,
+        expected_new_transaction_count,
+    ):
+        """
+        Create, reverse, then send the same create request again. The request's idempotency_key is used, and the
+        reversed transaction is never committed or enrolled again.
+        """
+        mock_lms_user_client.return_value.best_effort_user_data.return_value = {'email': 'edx@example.com'}
+        mock_get_content_summary.return_value = {'content_key': 'edX+test', 'source': 'edX', 'geag_variant_id': None}
+        mock_enterprise_client.enroll.return_value = str(uuid.uuid4())
+        self.set_up_operator()
+        url = reverse("api:v1:transaction-list")
+        post_data = {
+            "subsidy_uuid": str(self.subsidy_1.uuid),
+            "lms_user_id": 1234,
+            "content_key": "course-v1:edX-test-course",
+            "subsidy_access_policy_uuid": str(uuid.uuid4()),
+            **extra_post_data,
+        }
+        starting_balance = self.subsidy_1.current_balance()
+
+        first_response = self.client.post(url, post_data)
+        assert first_response.status_code == status.HTTP_201_CREATED
+        first_response_data = first_response.json()
+        assert {key: first_response_data[key] for key in extra_post_data} == extra_post_data
+        reversed_transaction = Transaction.objects.get(uuid=first_response_data["uuid"])
+        ReversalFactory(transaction=reversed_transaction, quantity=1000)
+        assert self.subsidy_1.current_balance() == starting_balance
+        transaction_count = Transaction.objects.count()
+
+        second_response = self.client.post(url, post_data)
+
+        assert second_response.status_code == expected_status
+        second_response_data = second_response.json()
+        assert {key: second_response_data[key] for key in expected_body} == expected_body
+        assert Transaction.objects.count() == transaction_count + expected_new_transaction_count
+        assert self.subsidy_1.current_balance() == starting_balance - 1000 * expected_new_transaction_count
+        assert mock_enterprise_client.enroll.call_count == 1 + expected_new_transaction_count
+        reversed_transaction.refresh_from_db()
+        assert reversed_transaction.state == TransactionStateChoices.COMMITTED
+        assert reversed_transaction.get_reversal() is not None
+
+    @mock.patch('enterprise_subsidy.apps.subsidy.models.is_geag_fulfillment', return_value=False)
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.enterprise_client")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.price_for_content", return_value=1000)
+    @mock.patch("enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi.get_content_summary")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.lms_user_client")
+    def test_create_with_another_learners_idempotency_key(
+        self,
+        mock_lms_user_client,
+        mock_get_content_summary,
+        mock_price_for_content,  # pylint: disable=unused-argument
+        mock_enterprise_client,
+        mock_is_geag_fulfillment,  # pylint: disable=unused-argument
+    ):
+        """
+        Test create Transaction, 422 when the idempotency_key belongs to another learner's transaction, which is left
+        untouched and not enrolled. The response doesn't identify that transaction.
+        """
+        mock_lms_user_client.return_value.best_effort_user_data.return_value = {'email': 'edx@example.com'}
+        mock_get_content_summary.return_value = {'content_key': 'edX+test', 'source': 'edX', 'geag_variant_id': None}
+        self.set_up_operator()
+        other_learners_transaction = TransactionFactory(
+            ledger=self.subsidy_1.ledger,
+            idempotency_key="shared-caller-key",
+            lms_user_id=5678,
+            content_key="course-v1:edX-test-course",
+            quantity=-1000,
+            state=TransactionStateChoices.FAILED,
+        )
+        post_data = {
+            "subsidy_uuid": str(self.subsidy_1.uuid),
+            "lms_user_id": 1234,
+            "content_key": "course-v1:edX-test-course",
+            "subsidy_access_policy_uuid": str(uuid.uuid4()),
+            "idempotency_key": "shared-caller-key",
+        }
+
+        response = self.client.post(reverse("api:v1:transaction-list"), post_data)
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.json() == {"Error": "This idempotency_key can't be used. Retry with a new one."}
+        mock_enterprise_client.enroll.assert_not_called()
+        other_learners_transaction.refresh_from_db()
+        assert other_learners_transaction.state == TransactionStateChoices.FAILED
+        assert other_learners_transaction.lms_user_id == 5678
+
+    @ddt.data(
+        # JSON: lms_user_id arrives as an int.
+        {'request_format': 'json'},
+        # Form-encoded: lms_user_id arrives as a string.
+        {'request_format': 'multipart'},
+    )
+    @ddt.unpack
+    @mock.patch('enterprise_subsidy.apps.subsidy.models.is_geag_fulfillment', return_value=False)
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.enterprise_client")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.price_for_content", return_value=1000)
+    @mock.patch("enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi.get_content_summary")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.lms_user_client")
+    def test_create_retries_the_learners_own_failed_transaction(
+        self,
+        mock_lms_user_client,
+        mock_get_content_summary,
+        mock_price_for_content,  # pylint: disable=unused-argument
+        mock_enterprise_client,
+        mock_is_geag_fulfillment,  # pylint: disable=unused-argument
+        request_format,
+    ):
+        """
+        Test create Transaction, 201 when the idempotency_key belongs to the learner's own failed transaction for the
+        content: that transaction is enrolled and committed, whatever the request's encoding.
+        """
+        mock_lms_user_client.return_value.best_effort_user_data.return_value = {'email': 'edx@example.com'}
+        mock_get_content_summary.return_value = {'content_key': 'edX+test', 'source': 'edX', 'geag_variant_id': None}
+        mock_enterprise_client.enroll.return_value = str(uuid.uuid4())
+        self.set_up_operator()
+        failed_transaction = TransactionFactory(
+            ledger=self.subsidy_1.ledger,
+            idempotency_key="caller-idempotency-key",
+            lms_user_id=1234,
+            content_key="course-v1:edX-test-course",
+            quantity=-1000,
+            state=TransactionStateChoices.FAILED,
+        )
+        post_data = {
+            "subsidy_uuid": str(self.subsidy_1.uuid),
+            "lms_user_id": 1234,
+            "content_key": "course-v1:edX-test-course",
+            "subsidy_access_policy_uuid": str(uuid.uuid4()),
+            "idempotency_key": "caller-idempotency-key",
+        }
+
+        response = self.client.post(reverse("api:v1:transaction-list"), post_data, format=request_format)
+
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        assert response.json()["uuid"] == str(failed_transaction.uuid)
+        assert response.json()["state"] == TransactionStateChoices.COMMITTED
+        mock_enterprise_client.enroll.assert_called_once()
 
     def test_fetch_transaction_with_external_reference(self):
         """

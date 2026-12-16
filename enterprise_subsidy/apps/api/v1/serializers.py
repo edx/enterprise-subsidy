@@ -15,6 +15,7 @@ from enterprise_subsidy.apps.fulfillment.api import FulfillmentException
 from enterprise_subsidy.apps.subsidy.models import (
     ContentNotFoundForCustomerException,
     PriceValidationError,
+    RedemptionIdempotencyKeyError,
     RevenueCategoryChoices,
     Subsidy
 )
@@ -297,6 +298,9 @@ class TransactionCreationRequestSerializer(serializers.ModelSerializer):
                 f'Error fulfilling transactions for {validated_data} in subsidy {subsidy.uuid}'
             )
             raise exc
+        except RedemptionIdempotencyKeyError:
+            # Already logged by the subsidy, with the transaction uuid.
+            raise
         except Exception as exc:
             logger.exception(
                 f'Encountered an exception while creating transaction for {validated_data}'
