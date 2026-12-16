@@ -745,10 +745,6 @@ class TransactionAdminCreateViewTests(APITestBase):
             'expected_error_code': ErrorCodes.CONTENT_NOT_FOUND,
         },
         {
-            'exception_to_raise': Exception('Other error'),
-            'expected_error_code': ErrorCodes.TRANSACTION_CREATION_ERROR,
-        },
-        {
             'exception_to_raise': FulfillmentException('Fulfillment failure'),
             'expected_error_code': ErrorCodes.FULFILLMENT_ERROR,
         },
@@ -789,6 +785,34 @@ class TransactionAdminCreateViewTests(APITestBase):
             'detail': str(exception_to_raise),
             'code': expected_error_code,
         }
+
+    def test_operator_creation_unexpected_error_text_is_only_logged(self):
+        """
+        Any other exception is a generic 422: its text can hold internal details, and enterprise-access shows the detail
+        to learners. The text is logged instead.
+        """
+        self.set_up_operator()
+        url = reverse("api:v2:transaction-admin-list-create", args=[self.subsidy_1.uuid])
+        creation_request_payload = {
+            'lms_user_id': STATIC_LMS_USER_ID,
+            'content_key': self.content_key_2,
+            'subsidy_access_policy_uuid': self.subsidy_access_policy_1_uuid,
+            'idempotency_key': 'my-idempotency-key',
+        }
+
+        with mock.patch(
+            'enterprise_subsidy.apps.subsidy.models.Subsidy.redeem',
+            side_effect=Exception('internal details'),
+            autospec=True,
+        ), self.assertLogs('enterprise_subsidy.apps.api.v1.serializers', level='ERROR') as logs:
+            response = self.client.post(url, creation_request_payload)
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.json() == {
+            'detail': 'Error creating transaction.',
+            'code': ErrorCodes.TRANSACTION_CREATION_ERROR,
+        }
+        assert 'internal details' in logs.output[0]
 
     @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.enterprise_client")
     @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.price_for_content")
@@ -1017,10 +1041,7 @@ class TransactionAdminCreateViewTests(APITestBase):
             'extra_request_data': {'idempotency_key': 'my-idempotency-key'},
             'expected_status': status.HTTP_422_UNPROCESSABLE_ENTITY,
             'expected_body': {
-                'detail': (
-                    'Transaction {reversed_uuid} for this idempotency_key was reversed and cannot be redeemed again. '
-                    'Retry with a new idempotency_key.'
-                ),
+                'detail': "This idempotency_key can't be used. Retry with a new one.",
                 'code': ErrorCodes.TRANSACTION_CREATION_ERROR,
             },
             'expected_new_transaction_count': 0,
@@ -1069,9 +1090,7 @@ class TransactionAdminCreateViewTests(APITestBase):
 
         assert second_response.status_code == expected_status
         response_data = second_response.json()
-        assert {key: response_data[key] for key in expected_body} == {
-            key: value.format(reversed_uuid=reversed_transaction.uuid) for key, value in expected_body.items()
-        }
+        assert {key: response_data[key] for key in expected_body} == expected_body
         assert Transaction.objects.count() == transaction_count + expected_new_transaction_count
         assert self.subsidy_1.current_balance() == starting_balance - 1000 * expected_new_transaction_count
         assert mock_enterprise_client.enroll.call_count == 1 + expected_new_transaction_count

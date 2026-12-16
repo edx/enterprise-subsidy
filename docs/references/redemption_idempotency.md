@@ -18,7 +18,10 @@ enterprise-access always sends a key, and changes it after each failed or revers
 | Key of another learner's transaction, or of one for other content (any state) | `OtherRedemptionIdempotencyKeyError`; nothing is changed or enrolled. v1: 422 `{"Error": ...}`. v2: 422 `transaction_creation_error` |
 | Key of a reversed transaction | `ReversedTransactionRedemptionError`; nothing is changed or enrolled. v1: 422 `{"Error": ...}`. v2: 422 `transaction_creation_error` |
 
-Both refusals subclass `RedemptionIdempotencyKeyError`, which the endpoints catch.
+Both refusals subclass `RedemptionIdempotencyKeyError`, which the endpoints catch. They answer with the same fixed
+message (`IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE`), never the exception's text: it names the existing transaction, which may
+be another learner's, and enterprise-access passes v2's `detail` on to the learner. To find the transaction and the
+reason, search this service's logs for `Refusing to redeem`.
 
 ## Keys generated without a caller key (ENT-12581)
 

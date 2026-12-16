@@ -1596,12 +1596,7 @@ class TransactionViewSetTests(APITestBase):
         {
             'extra_post_data': {'idempotency_key': 'caller-idempotency-key'},
             'expected_status': status.HTTP_422_UNPROCESSABLE_ENTITY,
-            'expected_body': {
-                'Error': (
-                    'Transaction {reversed_uuid} for this idempotency_key was reversed and cannot be redeemed again. '
-                    'Retry with a new idempotency_key.'
-                ),
-            },
+            'expected_body': {'Error': "This idempotency_key can't be used. Retry with a new one."},
             'expected_new_transaction_count': 0,
         },
     )
@@ -1649,9 +1644,7 @@ class TransactionViewSetTests(APITestBase):
 
         assert second_response.status_code == expected_status
         second_response_data = second_response.json()
-        assert {key: second_response_data[key] for key in expected_body} == {
-            key: value.format(reversed_uuid=reversed_transaction.uuid) for key, value in expected_body.items()
-        }
+        assert {key: second_response_data[key] for key in expected_body} == expected_body
         assert Transaction.objects.count() == transaction_count + expected_new_transaction_count
         assert self.subsidy_1.current_balance() == starting_balance - 1000 * expected_new_transaction_count
         assert mock_enterprise_client.enroll.call_count == 1 + expected_new_transaction_count
@@ -1674,7 +1667,7 @@ class TransactionViewSetTests(APITestBase):
     ):
         """
         Test create Transaction, 422 when the idempotency_key belongs to another learner's transaction, which is left
-        untouched and not enrolled.
+        untouched and not enrolled. The response doesn't identify that transaction.
         """
         mock_lms_user_client.return_value.best_effort_user_data.return_value = {'email': 'edx@example.com'}
         mock_get_content_summary.return_value = {'content_key': 'edX+test', 'source': 'edX', 'geag_variant_id': None}
@@ -1698,7 +1691,7 @@ class TransactionViewSetTests(APITestBase):
         response = self.client.post(reverse("api:v1:transaction-list"), post_data)
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-        assert str(other_learners_transaction.uuid) in response.json()["Error"]
+        assert response.json() == {"Error": "This idempotency_key can't be used. Retry with a new one."}
         mock_enterprise_client.enroll.assert_not_called()
         other_learners_transaction.refresh_from_db()
         assert other_learners_transaction.state == TransactionStateChoices.FAILED

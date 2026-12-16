@@ -17,6 +17,7 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import ParseError
 from rest_framework.response import Response
 
+from enterprise_subsidy.apps.api.exceptions import IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE
 from enterprise_subsidy.apps.api.paginators import TransactionListPaginator
 from enterprise_subsidy.apps.api.v1 import utils
 from enterprise_subsidy.apps.api.v1.decorators import require_at_least_one_query_parameter
@@ -433,8 +434,11 @@ class TransactionViewSet(
                 {"Error": "The given content_key is not in any catalog for this customer."},
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
-        except RedemptionIdempotencyKeyError as exc:
-            return Response({"Error": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        except RedemptionIdempotencyKeyError:
+            return Response(
+                {"Error": IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
         if not transaction:
             return Response(
                 {"Error": "The given content_key is not currently redeemable for the given subsidy."},
