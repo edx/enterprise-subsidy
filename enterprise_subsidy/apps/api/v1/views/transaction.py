@@ -17,6 +17,7 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import ParseError
 from rest_framework.response import Response
 
+from enterprise_subsidy.apps.api.exceptions import IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE
 from enterprise_subsidy.apps.api.paginators import TransactionListPaginator
 from enterprise_subsidy.apps.api.v1 import utils
 from enterprise_subsidy.apps.api.v1.decorators import require_at_least_one_query_parameter
@@ -32,10 +33,13 @@ from enterprise_subsidy.apps.subsidy.constants import (
 from enterprise_subsidy.apps.subsidy.models import (
     ContentNotFoundForCustomerException,
     EnterpriseSubsidyRoleAssignment,
+    RedemptionIdempotencyKeyError,
     Subsidy
 )
 
 logger = logging.getLogger(__name__)
+
+IDEMPOTENCY_KEY_MAX_LENGTH = Transaction._meta.get_field('idempotency_key').max_length
 
 
 class TransactionViewSet(
@@ -355,6 +359,9 @@ class TransactionViewSet(
               The content for which a fulfillment is created.
         - ``subsidy_access_policy_uuid`` (POST data, required):
               The uuid of the policy that allowed the ledger transaction to be created.
+        - ``idempotency_key`` (POST data, optional):
+              Identifies this redemption attempt. Without one, a key is generated from the subsidy, price, learner,
+              content, policy and the learner's reversed redemptions of the content.
 
         Returns:
             rest_framework.response.Response:
@@ -362,9 +369,9 @@ class TransactionViewSet(
                      `Error` key.
                 403: The requester has insufficient create permissions.  Response body is JSON with a single `Error`
                      key.
-                422: The subisdy is not redeemable in a way that IS NOT retryable (e.g. the balance is too low, or
-                     content is not in catalog, etc.).  Response body is JSON with a
-                     single `Error` key.
+                422: The subisdy is not redeemable in a way that IS NOT retryable (e.g. the balance is too low,
+                     content is not in catalog, or the idempotency_key belongs to a reversed transaction, etc.).
+                     Response body is JSON with a single `Error` key.
                 429: The subisdy is not redeemable in a way that IS retryable (e.g. something else is already holding a
                      lock on the requested Ledger).  Response body is JSON with a single
                      `Error` key.
@@ -375,6 +382,7 @@ class TransactionViewSet(
         content_key = request.data.get("content_key")
         subsidy_access_policy_uuid = request.data.get("subsidy_access_policy_uuid")
         metadata = request.data.get("metadata")
+        idempotency_key = request.data.get("idempotency_key")
         if not all([subsidy_uuid, lms_user_id, content_key, subsidy_access_policy_uuid]):
             return Response(
                 {
@@ -393,6 +401,13 @@ class TransactionViewSet(
                 {"Error": "One or more UUID fields are not valid UUIDs: [subsidy_uuid, subsidy_access_policy_uuid]"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str) or len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH
+        ):
+            return Response(
+                {"Error": f"idempotency_key must be a string of at most {IDEMPOTENCY_KEY_MAX_LENGTH} characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
             subsidy = Subsidy.objects.get(uuid=request.data.get("subsidy_uuid"))
         except Subsidy.DoesNotExist:
@@ -405,6 +420,7 @@ class TransactionViewSet(
                 lms_user_id,
                 content_key,
                 subsidy_access_policy_uuid,
+                idempotency_key=idempotency_key,
                 metadata=metadata
             )
         except LedgerLockAttemptFailed as exc:
@@ -416,6 +432,11 @@ class TransactionViewSet(
         except ContentNotFoundForCustomerException:
             return Response(
                 {"Error": "The given content_key is not in any catalog for this customer."},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        except RedemptionIdempotencyKeyError:
+            return Response(
+                {"Error": IDEMPOTENCY_KEY_NOT_USABLE_MESSAGE},
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
         if not transaction:

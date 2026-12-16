@@ -28,6 +28,7 @@ from test_utils.utils import MockResponse
 
 from ..models import (
     ContentNotFoundForCustomerException,
+    OtherRedemptionIdempotencyKeyError,
     PriceValidationError,
     ReversedTransactionRedemptionError,
     Subsidy
@@ -778,6 +779,43 @@ class SubsidyRedemptionAfterReversalTestCase(RedemptionTestMixin, TestCase):
         self.assertEqual(transaction.uuid, reversed_transaction.uuid)
         self.assertEqual(transaction.state, TransactionStateChoices.COMMITTED)
         self.assertEqual(transaction.modified, modified)
+
+    @ddt.data(
+        # Another learner's failed transaction, which the key alone would retry.
+        {'owner': {'lms_user_id': LMS_USER_ID + 1}, 'state': TransactionStateChoices.FAILED},
+        # Another learner's committed transaction.
+        {'owner': {'lms_user_id': LMS_USER_ID + 1}, 'state': TransactionStateChoices.COMMITTED},
+        # This learner's failed transaction for other content.
+        {'owner': {'content_key': 'course-v1:edX+Other+2026'}, 'state': TransactionStateChoices.FAILED},
+        # This learner's committed transaction for other content.
+        {'owner': {'content_key': 'course-v1:edX+Other+2026'}, 'state': TransactionStateChoices.COMMITTED},
+    )
+    @ddt.unpack
+    def test_key_of_another_learners_or_contents_transaction_is_refused(self, owner, state):
+        """
+        A caller key that leads to another learner's transaction, or to one for other content, is refused whatever
+        that transaction's state: no state change, no enrollment, no new transaction.
+        """
+        other_transaction = TransactionFactory.create(**{
+            'ledger': self.subsidy.ledger,
+            'idempotency_key': 'shared-caller-key',
+            'quantity': -PRICE,
+            'state': state,
+            'lms_user_id': LMS_USER_ID,
+            'content_key': CONTENT_KEY,
+            **owner,
+        })
+        modified = Transaction.objects.get(uuid=other_transaction.uuid).modified
+        transaction_count = Transaction.objects.count()
+
+        with self.assertRaisesRegex(OtherRedemptionIdempotencyKeyError, str(other_transaction.uuid)):
+            self._redeem(idempotency_key='shared-caller-key')
+
+        self.mock_enterprise_client.enroll.assert_not_called()
+        transaction = Transaction.objects.get(uuid=other_transaction.uuid)
+        self.assertEqual(transaction.state, state)
+        self.assertEqual(transaction.modified, modified)
+        self.assertEqual(Transaction.objects.count(), transaction_count)
 
 
 class SubsidyManagerTestCase(TestCase):
