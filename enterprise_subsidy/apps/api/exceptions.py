@@ -89,3 +89,19 @@ class SplitPriceMismatchAPIException(SplitRedemptionAPIException):
         super().__init__(detail=detail)
         # Set after __init__: APIException turns every value in a dict ``detail`` into a string.
         self.detail['canonical_price_cents'] = canonical_price_cents
+
+
+class RedemptionInProgressAPIException(SubsidyAPIException):
+    """
+    Raised when a redemption of the requested enrollment is in progress: 409 ``redemption_in_progress``. The body
+    carries that redemption's serialized transaction as ``transaction`` (None if it has none yet), so the caller can
+    poll it.
+    """
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = 'A redemption of this content by this learner is in progress.'
+    default_code = ErrorCodes.REDEMPTION_IN_PROGRESS
+
+    def __init__(self, transaction_data, detail=None):
+        super().__init__(detail=detail)
+        # Set after __init__: APIException turns every value in a dict ``detail`` into a string.
+        self.detail['transaction'] = transaction_data

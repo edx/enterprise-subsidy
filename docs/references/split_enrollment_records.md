@@ -10,8 +10,8 @@ together fund one enrollment, without changing openedx-ledger.
 - **`SplitEnrollmentLeg`:** one ledger `Transaction` paying part of a record. Its amount, subsidy and budget are read
   from the transaction, not copied.
 - **Created by:** migration `transaction.0001_split_enrollment_models`. Phase 1a ships these tables dormant: no split
-  is created until the split redemption endpoint ships, so only the refund cascade and reconciliation (below) read
-  them, and only for splits that exist.
+  is created until ENT-12423 ships. Until then they are only read, by the split redemption endpoint's guard
+  (ENT-12426, see split_redemptions.md), the refund cascade and reconciliation (both below).
 - **Admin:** read-only, under **Transaction** in the Django admin. Legs are shown inline on the record.
 
 ## Admin API visibility (`split_funding`)

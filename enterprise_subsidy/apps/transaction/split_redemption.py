@@ -11,6 +11,7 @@ from uuid import UUID
 
 from openedx_ledger.models import Transaction, TransactionStateChoices
 
+from enterprise_subsidy.apps.subsidy.models import Subsidy
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.reconciliation import LIVE_TRANSACTION, find_legs
 
@@ -19,6 +20,30 @@ logger = logging.getLogger(__name__)
 LOG_PREFIX = '[split redemption]'
 
 IN_PROGRESS_TRANSACTION_STATES = (TransactionStateChoices.CREATED, TransactionStateChoices.PENDING)
+
+
+@dataclass(frozen=True)
+class SplitLeg:
+    """
+    One leg of a split redemption: the amount, in positive USD cents, that ``subsidy`` pays through the given budget.
+    """
+    leg_order: int
+    subsidy: Subsidy
+    subsidy_access_policy_uuid: UUID
+    quantity: int
+
+
+@dataclass(frozen=True)
+class ValidatedSplitRedemption:
+    """
+    A split redemption request that passed every check, ready for the guard, claim and execution steps.
+    """
+    enterprise_customer_uuid: UUID
+    lms_user_id: int
+    content_key: str
+    metadata: dict
+    legs: tuple  # SplitLeg, in draw order: leg 1 first
+    canonical_price_cents: int
 
 
 @dataclass(frozen=True)
