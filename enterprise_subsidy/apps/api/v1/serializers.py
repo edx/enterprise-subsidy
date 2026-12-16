@@ -16,6 +16,7 @@ from enterprise_subsidy.apps.subsidy.models import (
     ContentNotFoundForCustomerException,
     PriceValidationError,
     RevenueCategoryChoices,
+    ReversedTransactionRedemptionError,
     Subsidy
 )
 
@@ -296,6 +297,9 @@ class TransactionCreationRequestSerializer(serializers.ModelSerializer):
             logger.error(
                 f'Error fulfilling transactions for {validated_data} in subsidy {subsidy.uuid}'
             )
+            raise exc
+        except ReversedTransactionRedemptionError as exc:
+            # Already logged by the subsidy, with the transaction uuid.
             raise exc
         except Exception as exc:
             logger.exception(

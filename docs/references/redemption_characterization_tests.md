@@ -37,15 +37,17 @@ moment.
    `(None, False)`, and an out-of-bounds requested price raises `PriceValidationError`. Nothing is written either way.
 
 ## Gotchas
-- **Mock only external boundaries.** The suite patches `ContentMetadataApi`, `Subsidy.enterprise_client`, the LMS
+- **Mock only external boundaries.** The suite (through `RedemptionTestMixin` in `apps/subsidy/tests/mixins.py`, which
+  other redemption tests reuse) patches `ContentMetadataApi`, `Subsidy.enterprise_client`, the LMS
   user client, `GEAGFulfillmentHandler._fulfill_in_geag` / `cancel_fulfillment` and the functions in
   `enterprise_subsidy.apps.core.event_bus`. It never patches `Subsidy` redemption methods, so a refactor can't bypass
   it. Refactored helpers must keep calling the event bus as `event_bus.send_transaction_*()` through the module, or
   the patches stop intercepting them.
 - **Retries without an idempotency key reuse the same row.** With no caller key, `_create_redemption()` derives the
-  key from the ledger, price, learner, content and policy only. A retry after a failure gets the failed row back
-  from `get_or_create()` and moves it through `pending` to `committed`. enterprise-access avoids this by sending a key
-  that changes after each failed or reversed redemption, which is why the happy path pins the caller's key.
-- **A redeem without a key after a reversal re-commits the reversed row** (a known bug, deliberately not pinned): the
-  learner is enrolled again and the balance doesn't change. Only callers that send no key can reach it.
-  `POST /api/v1/transactions/` drops any key it is sent, and the v2 create endpoint makes it optional.
+  key from the ledger, price, learner, content and policy, plus the learner's reversed redemptions of the content. A
+  retry after a failure gets the failed row back from `get_or_create()` and moves it through `pending` to
+  `committed`. enterprise-access sends a key that changes after each failed or reversed redemption, which is why the
+  happy path pins the caller's key.
+- **A redeem after a reversal never re-commits the reversed row** (fixed in ENT-12581, tested in `test_models.py` and
+  the API tests rather than here): without a key it gets a new transaction, and a key that leads to a reversed row is
+  refused. See `redemption_idempotency.md`.
