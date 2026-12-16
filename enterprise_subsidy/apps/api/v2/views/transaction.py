@@ -42,7 +42,7 @@ from enterprise_subsidy.apps.subsidy.constants import (
 from enterprise_subsidy.apps.subsidy.models import (
     ContentNotFoundForCustomerException,
     PriceValidationError,
-    ReversedTransactionRedemptionError,
+    RedemptionIdempotencyKeyError,
     Subsidy
 )
 
@@ -263,7 +263,7 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
                 detail=str(exc),
                 code=ErrorCodes.FULFILLMENT_ERROR,
             )
-        except (ReversedTransactionRedemptionError, TransactionCreationError) as exc:
+        except (RedemptionIdempotencyKeyError, TransactionCreationError) as exc:
             raise TransactionCreationAPIException(detail=str(exc))
 
 

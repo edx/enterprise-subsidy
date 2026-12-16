@@ -61,11 +61,26 @@ class PriceValidationError(ValidationError):
     """
 
 
-class ReversedTransactionRedemptionError(Exception):
+class RedemptionIdempotencyKeyError(Exception):
+    """
+    Raised when a redemption's idempotency key leads to an existing transaction that this redemption can't use.
+    Nothing is changed or enrolled; the caller should retry with a new idempotency key.
+    """
+
+
+class ReversedTransactionRedemptionError(RedemptionIdempotencyKeyError):
     """
     Raised when a redemption's idempotency key leads to a transaction that has been reversed (refunded).
 
     A reversed transaction is final: committing it again would enroll the learner without charging the subsidy.
+    """
+
+
+class OtherRedemptionIdempotencyKeyError(RedemptionIdempotencyKeyError):
+    """
+    Raised when a redemption's idempotency key leads to another learner's transaction, or to one for other content.
+
+    Using it would enroll this learner against, and commit, a transaction recorded for someone or something else.
     """
 
 
@@ -506,8 +521,9 @@ class Subsidy(TimeStampedModel):
         Raises:
             openedx_ledger.models.LedgerLockAttemptFailed:
                 Raises this if there's another attempt in process to add a transaction to this Ledger.
-            ReversedTransactionRedemptionError:
-                Raises this if the idempotency key leads to a reversed transaction, which is left untouched.
+            RedemptionIdempotencyKeyError:
+                Raises a subclass of this if the idempotency key leads to a transaction this redemption can't use
+                (reversed, or another learner's or content's), which is left untouched.
             Exception:
                 All other exceptions raised during the creation of an enrollment.  This should have already triggered
                 the rollback of a pending transaction.
@@ -608,6 +624,9 @@ class Subsidy(TimeStampedModel):
                 Raises this if there's another attempt in process to add a transaction to this Ledger.
             openedx_ledger.api.LedgerBalanceExceeded:
                 Raises this if the transaction would cause the balance of the ledger to become negative.
+            OtherRedemptionIdempotencyKeyError:
+                Raises this, before any state change or enrollment, if the idempotency key leads to another
+                learner's transaction or one for other content.
             ReversedTransactionRedemptionError:
                 Raises this, before any state change or enrollment, if the idempotency key leads to a reversed
                 transaction.
@@ -633,8 +652,20 @@ class Subsidy(TimeStampedModel):
             subsidy_access_policy_uuid=subsidy_access_policy_uuid,
             **tx_metadata,
         )
+        # The ledger returns the existing transaction for a known key, whoever it was created for. lms_user_id may
+        # arrive as a string (form-encoded v1 requests), so compare it as one.
+        if (str(ledger_transaction.lms_user_id), ledger_transaction.content_key) != (str(lms_user_id), content_key):
+            logger.warning(
+                f'Refusing to redeem transaction {ledger_transaction.uuid} in subsidy {self.uuid} for learner '
+                f'{lms_user_id} and content {content_key}: its idempotency key belongs to learner '
+                f'{ledger_transaction.lms_user_id} and content {ledger_transaction.content_key}.'
+            )
+            raise OtherRedemptionIdempotencyKeyError(
+                f'Transaction {ledger_transaction.uuid} for this idempotency_key belongs to another learner or content '
+                'and cannot be redeemed. Retry with a new idempotency_key.'
+            )
         if ledger_transaction.get_reversal():
-            # The ledger returns the existing transaction for a known key. Never commit a reversed one again.
+            # Never commit a reversed transaction again.
             logger.warning(
                 f'Refusing to redeem reversed transaction {ledger_transaction.uuid} again in subsidy {self.uuid}.'
             )

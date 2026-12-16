@@ -5,8 +5,8 @@
 `_create_redemption()` (`enterprise_subsidy/apps/subsidy/models.py`) does with that row decides whether a repeat
 request retries, creates or refuses.
 
-`POST /api/v2/subsidies/<subsidy_uuid>/admin/transactions/` passes the request's optional `idempotency_key` to
-`redeem()`. `POST /api/v1/transactions/` sends none. Both are operator-only.
+Both create endpoints pass the request's optional `idempotency_key` to `redeem()`:
+`POST /api/v1/transactions/` and `POST /api/v2/subsidies/<subsidy_uuid>/admin/transactions/`. Both are operator-only.
 enterprise-access always sends a key, and changes it after each failed or reversed redemption
 (`_redemptions_for_idempotency_key()` in its `subsidy_access_policy/models.py`).
 
@@ -15,7 +15,10 @@ enterprise-access always sends a key, and changes it after each failed or revers
 | The learner already has a committed, unreversed transaction for the content | That transaction, `created=False` (200), whatever the key or policy |
 | New key | New transaction (201) |
 | Key of a failed transaction | The failed row is retried: pending, enroll, committed (201) |
-| Key of a reversed transaction | `ReversedTransactionRedemptionError`; nothing is changed or enrolled. v2: 422 `transaction_creation_error` |
+| Key of another learner's transaction, or of one for other content (any state) | `OtherRedemptionIdempotencyKeyError`; nothing is changed or enrolled. v1: 422 `{"Error": ...}`. v2: 422 `transaction_creation_error` |
+| Key of a reversed transaction | `ReversedTransactionRedemptionError`; nothing is changed or enrolled. v1: 422 `{"Error": ...}`. v2: 422 `transaction_creation_error` |
+
+Both refusals subclass `RedemptionIdempotencyKeyError`, which the endpoints catch.
 
 ## Keys generated without a caller key (ENT-12581)
 
@@ -45,6 +48,12 @@ a SHA-256 hash of their sorted uuids. So:
 - **The refusal is a backstop.** It covers a caller re-sending the key of a reversed transaction and a reversal
   written between generating the key and creating the transaction. It runs after `create_transaction()`, so the
   `created` event has already been sent for the existing row, as it is when a failed row is retried.
-- **The refusal must stay between creating the transaction and marking it pending.** The KD-17 refactor (ENT-12431)
+- **Both refusals must stay between creating the transaction and marking it pending.** The KD-17 refactor (ENT-12431)
   splits `_create_redemption()` into helpers at exactly that point. `SubsidyRedemptionAfterReversalTestCase` fails if
-  the check, or the reversals in the generated key, are lost.
+  either check, or the reversals in the generated key, are lost.
+- **A key is bound to the learner and content it was first used for.** The ledger's `get_or_create()` matches on the
+  key alone (the learner is only in its `defaults`), so without this check a caller key that matched another learner's
+  failed row would enroll this learner against it and commit it. `lms_user_id` is compared as a string, because
+  form-encoded v1 requests send it as one.
+- **v1 validates the key itself.** It reads `request.data` directly, so it returns 400 when the key isn't a string of
+  at most 255 characters (the ledger's column length). v2 validates it with `TransactionCreationRequestSerializer`.
