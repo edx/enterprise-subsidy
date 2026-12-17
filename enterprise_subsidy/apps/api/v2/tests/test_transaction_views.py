@@ -1935,6 +1935,8 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         (APPROVAL_METADATA, APPROVER_EMAIL, APPROVED_ON),
         # An offset is normalized to UTC.
         ({'approved_by': APPROVER_EMAIL, 'approved_on': '2026-12-14T15:00:00+05:30'}, APPROVER_EMAIL, APPROVED_ON),
+        # What enterprise-access sends: isoformat() of an aware UTC datetime, with microseconds.
+        ({'approved_on': '2026-12-14T09:30:00.123456+00:00'}, None, '2026-12-14T09:30:00.123456Z'),
         # A timestamp with no offset is read as UTC.
         ({'approved_on': '2026-12-14T09:30:00'}, None, APPROVED_ON),
         # Metadata is free-form: nothing here may fail the whole page.
@@ -1971,12 +1973,18 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         """
         Only ``?include_approval_details=true`` adds the fields: by default (what enterprise-access's can-redeem gets,
         and relays to learners) each row has exactly the base fields, even if its metadata records an approval.
+        Opting in costs no queries: the details come from the row itself.
         """
         self.set_up_admin()
         self._spend(self.APPROVAL_METADATA)
+        self._list(include_approval_details=None)  # The first JWT-authenticated request also updates the user record.
+        with CaptureQueriesContext(connection) as default_queries:
+            self._list(include_approval_details=None)
 
-        rows = self._list(include_approval_details=include_approval_details)
+        with CaptureQueriesContext(connection) as queries:
+            rows = self._list(include_approval_details=include_approval_details)
 
+        assert len(queries) == len(default_queries)
         assert rows
         for row in rows:
             if expect_approval_details:
@@ -1984,28 +1992,44 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
             else:
                 assert list(row) == TransactionSerializer.Meta.fields
 
-    def test_with_split_funding(self):
+    def test_budget_activity_query_with_split_funding(self):
         """
-        Both opt-ins together add both sets of fields, and each keeps its values.
+        The budget activity query (state, budget, paging, an unsupported ordering, and both opt-ins): the filters still
+        apply, every row has both sets of fields, and a refunded approved spend keeps its approval beside its reversal.
         """
         self.set_up_admin()
-        _, transactions = self._create_split()
+        _, legs = self._create_split()  # leg 1 is in the primary budget
         approved = self._spend(self.APPROVAL_METADATA)
+        refunded = self._spend(self.APPROVAL_METADATA)
+        ReversalFactory(transaction=refunded, state=TransactionStateChoices.COMMITTED, quantity=-refunded.quantity)
+        TransactionFactory(  # not committed: filtered out
+            state=TransactionStateChoices.PENDING, ledger=self.primary_subsidy.ledger, quantity=-1500,
+            subsidy_access_policy_uuid=self.primary_policy_uuid, metadata=self.APPROVAL_METADATA,
+        )
+        self._create_spend(  # another budget: filtered out
+            self.primary_subsidy.ledger, -1500, self.secondary_policy_uuid, metadata=self.APPROVAL_METADATA,
+        )
 
-        rows = {row['uuid']: row for row in self._list(include_split_funding='true')}
+        rows = {row['uuid']: row for row in self._list(
+            state='committed', subsidy_access_policy_uuid=str(self.primary_policy_uuid), page=1, page_size=25,
+            ordering='-enrollment_date', include_split_funding='true',
+        )}
 
-        assert set(rows) >= {str(transactions[1].uuid), str(approved.uuid)}
+        assert set(rows) == {str(legs[1].uuid), str(approved.uuid), str(refunded.uuid)}
         for row in rows.values():
             assert list(row) == TransactionSerializer.Meta.fields + ['split_funding'] + self.APPROVAL_FIELDS
-        assert rows[str(transactions[1].uuid)]['split_funding']['split_record_uuid']
-        assert rows[str(transactions[1].uuid)]['approved_by'] is None
-        assert rows[str(approved.uuid)]['split_funding'] is None
-        assert rows[str(approved.uuid)]['approved_by'] == self.APPROVER_EMAIL
-        assert rows[str(approved.uuid)]['approved_on'] == self.APPROVED_ON
+        assert rows[str(legs[1].uuid)]['split_funding'] and rows[str(legs[1].uuid)]['approved_by'] is None
+        for spend in (approved, refunded):
+            row = rows[str(spend.uuid)]
+            assert (row['approved_by'], row['approved_on'], row['split_funding']) == (
+                self.APPROVER_EMAIL, self.APPROVED_ON, None,
+            )
+        assert rows[str(refunded.uuid)]['reversal'] is not None
 
     def test_learner_list_has_no_approval_details(self):
         """
-        The learner-scoped v2 list shares the base view mixin but must keep the base serializer, even if asked.
+        The learner-scoped v2 list shares the base view mixin but must keep the base serializer, even if asked, and
+        the admin list refuses learners whatever the flag.
         """
         self.set_up_learner()
         spend = self._spend(self.APPROVAL_METADATA)
@@ -2018,24 +2042,8 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         assert [row['uuid'] for row in rows] == [str(spend.uuid)]
         assert 'approved_by' not in rows[0]
         assert 'approved_on' not in rows[0]
-
-    def test_query_count_does_not_grow_with_rows(self):
-        """
-        The details come from the row itself: many approved rows cost as many queries as one.
-        """
-        self.set_up_admin()
-        self._spend(self.APPROVAL_METADATA)
-        self._list()  # The first JWT-authenticated request also updates the user record.
-
-        with CaptureQueriesContext(connection) as one_row_queries:
-            self._list()
-        for _ in range(6):
-            self._spend(self.APPROVAL_METADATA)
-        with CaptureQueriesContext(connection) as many_rows_queries:
-            rows = self._list()
-
-        assert len(many_rows_queries) == len(one_row_queries)
-        assert sum(row['approved_by'] is not None for row in rows) == 7
+        admin_url = reverse('api:v2:transaction-admin-list-create', args=[self.primary_subsidy.uuid])
+        assert self.client.get(admin_url, {'include_approval_details': 'true'}).status_code == status.HTTP_403_FORBIDDEN
 
     def test_responses_match_the_documented_schema(self):
         """

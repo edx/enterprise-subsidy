@@ -196,13 +196,10 @@ class ApprovalDetailsSerializerMixin(serializers.Serializer):  # pylint: disable
         value = self._metadata_value(obj, APPROVED_ON_METADATA_KEY)
         if not isinstance(value, str):
             return None
-        try:
-            approved_on = parse_datetime(value)
+        try:  # parse_datetime() returns None for a malformed value, and to_representation() maps that to None
+            return serializers.DateTimeField().to_representation(parse_datetime(value))
         except ValueError:  # well-formed, but not a real date (e.g. month 13)
             return None
-        if approved_on is None:
-            return None
-        return serializers.DateTimeField().to_representation(approved_on)
 
 
 class TransactionApprovalSerializer(ApprovalDetailsSerializerMixin, TransactionSerializer):

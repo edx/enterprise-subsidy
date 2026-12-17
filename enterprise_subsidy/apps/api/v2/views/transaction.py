@@ -149,10 +149,10 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
 
     def get_serializer_class(self):
         if self.request.method.lower() == 'get':
-            # split_funding and the approval details are opt-in. enterprise-access's can-redeem fetches a learner's
-            # transactions from this list and returns them to the learner as-is, so by default the list keeps today's
-            # shape and queries: learners must not see split details (KD-13, KD-14) or an admin's email, and
-            # can-redeem must not pay for them (REQ-009).
+            # split_funding is opt-in. enterprise-access's can-redeem fetches a learner's transactions from this list
+            # and returns them to the learner as-is, so by default the list keeps today's shape and queries: learners
+            # must not see split details (KD-13, KD-14), and can-redeem must not pay for them (REQ-009).
+            # The approval details are opt-in for the same reason: learners must not see an admin's email.
             if self.include_split_funding and self.include_approval_details:
                 return TransactionAdminApprovalSerializer
             if self.include_split_funding:
