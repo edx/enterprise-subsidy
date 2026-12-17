@@ -29,6 +29,10 @@ So a transaction made before enterprise-access started sending them has `null` f
   default on, and don't send it from can-redeem. The learner-scoped list (`transaction-user-list`) ignores the flag.
   It is a separate flag from `include_split_funding`, and the two can be combined
   (`TransactionAdminApprovalSerializer`).
+- **`metadata` never shows the two keys.** Learners read `metadata`: their own transaction list, and enterprise-access
+  returns the create response and the admin list rows to them (redeem, can-redeem). So
+  `TransactionSerializer.get_metadata()` removes `APPROVAL_METADATA_KEYS` from every response. Django admin still shows
+  the stored metadata.
 - **Metadata is free-form and set by the caller.** This service doesn't verify the two keys. Operators create
   transactions, and enterprise-access is expected to set them only from its own approval record, never from metadata
   a learner sent. A missing, null, empty or wrongly typed value is returned as `null` rather than failing the page.

@@ -22,6 +22,13 @@ from enterprise_subsidy.apps.subsidy.models import (
 
 logger = getLogger(__name__)
 
+# Keys in ``Transaction.metadata`` where enterprise-access records who approved a spend, and when. ``metadata`` never
+# shows them, because learners read it (their own transactions, and enterprise-access's redeem and can-redeem
+# responses). Only the v2 admin list returns them, as fields, when asked. See transaction_approval_details.md.
+APPROVED_BY_METADATA_KEY = 'approved_by'
+APPROVED_ON_METADATA_KEY = 'approved_on'
+APPROVAL_METADATA_KEYS = frozenset({APPROVED_BY_METADATA_KEY, APPROVED_ON_METADATA_KEY})
+
 
 class SubsidySerializer(serializers.ModelSerializer):
     """
@@ -178,10 +185,13 @@ class TransactionSerializer(serializers.ModelSerializer):
     @extend_schema_field(serializers.JSONField)
     def get_metadata(self, obj) -> dict:
         """
-        Properly serialize this json/dict
+        Properly serialize this json/dict, without the approval keys (``APPROVAL_METADATA_KEYS``).
         http://web.archive.org/web/20230427144910/https://romansorin.com/blog/using-djangos-jsonfield-you-probably-dont-need-it-heres-why
         """
-        return obj.metadata
+        metadata = obj.metadata
+        if isinstance(metadata, dict) and not APPROVAL_METADATA_KEYS.isdisjoint(metadata):
+            return {key: value for key, value in metadata.items() if key not in APPROVAL_METADATA_KEYS}
+        return metadata
 
     @extend_schema_field(serializers.ChoiceField(UnitChoices.CHOICES))
     def get_unit(self, obj) -> str:

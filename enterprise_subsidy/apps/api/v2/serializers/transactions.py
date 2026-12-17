@@ -8,16 +8,15 @@ from django.utils.dateparse import parse_datetime
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from enterprise_subsidy.apps.api.v1.serializers import TransactionSerializer
+from enterprise_subsidy.apps.api.v1.serializers import (
+    APPROVED_BY_METADATA_KEY,
+    APPROVED_ON_METADATA_KEY,
+    TransactionSerializer
+)
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
 
 logger = logging.getLogger(__name__)
-
-# Keys in ``Transaction.metadata`` where the redeeming caller (enterprise-access) records who approved the spend, and
-# when. See docs/references/transaction_approval_details.md.
-APPROVED_BY_METADATA_KEY = 'approved_by'
-APPROVED_ON_METADATA_KEY = 'approved_on'
 
 
 def _leg_subsidy(leg):

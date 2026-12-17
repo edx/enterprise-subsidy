@@ -1912,7 +1912,7 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
     def test_approved_and_unapproved_rows(self, role):
         """
         A spend whose metadata records an approval carries it; every other row (spend with other or no metadata, and
-        the initial deposit) carries explicit nulls. The metadata itself is unchanged.
+        the initial deposit) carries explicit nulls. ``metadata`` doesn't repeat the approval.
         """
         getattr(self, f'set_up_{role}')()
         approved = self._spend(self.APPROVAL_METADATA)
@@ -1925,7 +1925,7 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         assert set(rows) == {str(tx.uuid) for tx in (approved, other_metadata, no_metadata, initial_deposit)}
         assert rows[str(approved.uuid)]['approved_by'] == self.APPROVER_EMAIL
         assert rows[str(approved.uuid)]['approved_on'] == self.APPROVED_ON
-        assert rows[str(approved.uuid)]['metadata'] == self.APPROVAL_METADATA
+        assert rows[str(approved.uuid)]['metadata'] == {}
         for unapproved in (other_metadata, no_metadata, initial_deposit):
             row = rows[str(unapproved.uuid)]
             assert row['approved_by'] is None
@@ -1959,6 +1959,26 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         row = next(row for row in self._list() if row['uuid'] == str(spend.uuid))
 
         assert (row['approved_by'], row['approved_on']) == (expected_approved_by, expected_approved_on)
+
+    @ddt.data(
+        ('admin', 'api:v2:transaction-admin-list-create', {}),  # what enterprise-access's can-redeem relays
+        ('admin', 'api:v2:transaction-admin-list-create', {'include_approval_details': 'true'}),
+        ('operator', 'api:v2:transaction-admin-list-create', {'lms_user_id': STATIC_LMS_USER_ID}),
+        ('learner', 'api:v2:transaction-user-list', {}),
+    )
+    @ddt.unpack
+    def test_metadata_never_shows_approval(self, role, url_name, params):
+        """
+        Learners read ``metadata`` (their own list, and enterprise-access's redeem and can-redeem responses), so it
+        never shows the approver; only the opt-in fields do. Other metadata is kept.
+        """
+        getattr(self, f'set_up_{role}')()
+        spend = self._spend({**self.APPROVAL_METADATA, 'foo': 'bar'})
+
+        response = self.client.get(reverse(url_name, args=[self.primary_subsidy.uuid]), {'page_size': 100, **params})
+
+        row = next(row for row in response.json()['results'] if row['uuid'] == str(spend.uuid))
+        assert row['metadata'] == {'foo': 'bar'}
 
     @ddt.data(
         ('true', True),
@@ -2104,6 +2124,7 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         })
 
         assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()['metadata'] == {}  # enterprise-access returns this response to the learner
         stored = Transaction.objects.get(idempotency_key='approved-redemption-key')
         assert stored.metadata == self.APPROVAL_METADATA
         row = next(row for row in self._list() if row['uuid'] == str(stored.uuid))
