@@ -47,7 +47,7 @@ class SplitRefundTestMixin:
         # edx-enterprise's cancel-fulfillment answers 200 for an enrollment that is already canceled.
         self.mock_oauth_client.post.return_value = MockResponse({}, 200)
         self.mock_send_reversed_event = self._patch('signals.handlers.send_transaction_reversed_event')
-        self._patch('api.send_transaction_reversed_event')
+        self.mock_send_unenrollment_reversed_event = self._patch('api.send_transaction_reversed_event')
         self.record, self.legs = self.make_split()
 
     def _patch(self, target):

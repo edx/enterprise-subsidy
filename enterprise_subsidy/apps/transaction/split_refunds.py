@@ -15,9 +15,9 @@ import logging
 from uuid import UUID
 
 from django.db import transaction as db_transaction
-from openedx_ledger.api import reverse_full_transaction
 from openedx_ledger.models import Transaction
 
+from enterprise_subsidy.apps.transaction.api import reverse_full_transaction_once
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentRecord, SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.reconciliation import split_leg_idempotency_key
 from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
@@ -132,12 +132,12 @@ def reverse_split_leg(leg: SplitEnrollmentLeg) -> bool:
             )
         return False
 
-    # If another path reverses this transaction between the check above and this write, the ledger raises
-    # IntegrityError on Reversal's one-to-one constraint (TR-18).
-    reverse_full_transaction(
-        transaction=transaction,
-        idempotency_key=split_leg_reversal_idempotency_key(leg.split_record_id, leg.leg_order),
+    # Another path can still reverse this transaction between the check above and this write (TR-18).
+    reversal = reverse_full_transaction_once(
+        transaction, split_leg_reversal_idempotency_key(leg.split_record_id, leg.leg_order),
     )
+    if reversal is None:
+        return False
     logger.info(
         '%s Reversed leg %s (transaction %s) of split %s.',
         LOG_PREFIX, leg.leg_order, transaction.uuid, leg.split_record_id,

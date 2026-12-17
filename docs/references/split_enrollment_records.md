@@ -152,9 +152,16 @@ to `listen_for_transaction_reversal()` in `apps/transaction/signals/handlers.py`
   `AttributeError` and the failure escapes.
 - **Never call `reverse_full_transaction()` for a leg that already has a reversal.** With the same idempotency key it
   returns the existing reversal but sends `TRANSACTION_REVERSED` again; with a different key it raises
-  `IntegrityError` on `Reversal`'s one-to-one constraint. `reverse_split_leg()` checks first. Two paths can still race
-  between that check and the write (TR-18, ENT-12418). Until ENT-12418 lands, a cascade that loses logs the
-  `IntegrityError` as an error, although the split still ends `reversed`.
+  `IntegrityError` on `Reversal`'s one-to-one constraint. `reverse_split_leg()` checks first.
+- **Two paths can still race between that check and the write** (TR-18, ENT-12418): the cascade and the learner
+  unenrollment handler on leg 1, or, for any transaction, the handler and ECS's "Unenroll &
+  Refund". Both the cascade and `reverse_transaction()` write through `reverse_full_transaction_once()`: when its
+  write raises `IntegrityError` and the transaction now has another path's reversal, it logs `[REVERSAL_RACE]` at INFO
+  with the transaction uuid and returns `None`. Any other `IntegrityError` is raised. The loser sends no second
+  reversed event, and the handler returns False (no reversal written). `reverse_full_transaction()` runs in a durable
+  atomic block, so the helper never runs inside an outer `atomic()`: don't wrap it in one, or Django raises
+  `RuntimeError`. The re-read after the failed write runs in autocommit and sees the other path's committed reversal
+  at READ COMMITTED (Django's MySQL default) or REPEATABLE READ.
 - **Tests run on-commit callbacks in a different order than production.** In a `TestCase`,
   `captureOnCommitCallbacks(execute=True)` runs a callback registered by another callback only after it returns; in
   production, the cascade scheduled by a sibling's own reversal runs as soon as that reversal commits, and finishes
