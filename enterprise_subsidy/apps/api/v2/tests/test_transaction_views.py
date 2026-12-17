@@ -1881,3 +1881,222 @@ class TransactionAdminExportSplitColumnsTests(SplitFundingTestMixin, APITestMixi
         assert len(many_rows_queries) == len(one_row_queries)
         assert len(rows) == 13
         assert sum(row['Split Funded'] == 'Yes' for row in rows.values()) == 6
+
+
+@ddt.ddt
+class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMixin):
+    """
+    Tests for ``approved_by`` and ``approved_on`` on the admin transaction list: read from ``Transaction.metadata``,
+    returned only with ``?include_approval_details=true``.
+    """
+    APPROVER_EMAIL = 'approver@example.com'
+    APPROVED_ON = '2026-12-14T09:30:00Z'
+    APPROVAL_METADATA = {'approved_by': APPROVER_EMAIL, 'approved_on': APPROVED_ON}
+    APPROVAL_FIELDS = ['approved_by', 'approved_on']
+
+    def _list(self, include_approval_details='true', **params):
+        """
+        GET the admin list, opted in to the approval details unless ``include_approval_details`` is None.
+        """
+        url = reverse('api:v2:transaction-admin-list-create', args=[self.primary_subsidy.uuid])
+        if include_approval_details is not None:
+            params['include_approval_details'] = include_approval_details
+        response = self.client.get(url, {'page_size': 100, **params})
+        assert response.status_code == status.HTTP_200_OK
+        return response.json()['results']
+
+    def _spend(self, metadata=None):
+        return self._create_spend(self.primary_subsidy.ledger, -1500, self.primary_policy_uuid, metadata=metadata)
+
+    @ddt.data('admin', 'operator')
+    def test_approved_and_unapproved_rows(self, role):
+        """
+        A spend whose metadata records an approval carries it; every other row (spend with other or no metadata, and
+        the initial deposit) carries explicit nulls. The metadata itself is unchanged.
+        """
+        getattr(self, f'set_up_{role}')()
+        approved = self._spend(self.APPROVAL_METADATA)
+        other_metadata = self._spend({'foo': 'bar'})
+        no_metadata = self._spend()
+        initial_deposit = self.primary_subsidy.ledger.transactions.order_by('created').first()
+
+        rows = {row['uuid']: row for row in self._list()}
+
+        assert set(rows) == {str(tx.uuid) for tx in (approved, other_metadata, no_metadata, initial_deposit)}
+        assert rows[str(approved.uuid)]['approved_by'] == self.APPROVER_EMAIL
+        assert rows[str(approved.uuid)]['approved_on'] == self.APPROVED_ON
+        assert rows[str(approved.uuid)]['metadata'] == self.APPROVAL_METADATA
+        for unapproved in (other_metadata, no_metadata, initial_deposit):
+            row = rows[str(unapproved.uuid)]
+            assert row['approved_by'] is None
+            assert row['approved_on'] is None
+
+    @ddt.data(
+        (APPROVAL_METADATA, APPROVER_EMAIL, APPROVED_ON),
+        # An offset is normalized to UTC.
+        ({'approved_by': APPROVER_EMAIL, 'approved_on': '2026-12-14T15:00:00+05:30'}, APPROVER_EMAIL, APPROVED_ON),
+        # A timestamp with no offset is read as UTC.
+        ({'approved_on': '2026-12-14T09:30:00'}, None, APPROVED_ON),
+        # Metadata is free-form: nothing here may fail the whole page.
+        (None, None, None),
+        ({}, None, None),
+        (['not', 'an', 'object'], None, None),
+        ({'approved_by': None, 'approved_on': None}, None, None),
+        ({'approved_by': '', 'approved_on': ''}, None, None),
+        ({'approved_by': 7, 'approved_on': 1765704600}, None, None),
+        ({'approved_by': ['a@example.com'], 'approved_on': {'when': APPROVED_ON}}, None, None),
+        ({'approved_by': APPROVER_EMAIL, 'approved_on': 'yesterday'}, APPROVER_EMAIL, None),
+        # Well-formed but not a real date.
+        ({'approved_by': APPROVER_EMAIL, 'approved_on': '2026-13-45T00:00:00Z'}, APPROVER_EMAIL, None),
+    )
+    @ddt.unpack
+    def test_values_are_validated_and_normalized(self, metadata, expected_approved_by, expected_approved_on):
+        self.set_up_admin()
+        spend = self._spend(metadata)
+
+        row = next(row for row in self._list() if row['uuid'] == str(spend.uuid))
+
+        assert (row['approved_by'], row['approved_on']) == (expected_approved_by, expected_approved_on)
+
+    @ddt.data(
+        ('true', True),
+        ('TRUE', True),
+        ('false', False),
+        ('', False),
+        ('1', False),
+        (None, False),
+    )
+    @ddt.unpack
+    def test_approval_details_are_opt_in(self, include_approval_details, expect_approval_details):
+        """
+        Only ``?include_approval_details=true`` adds the fields: by default (what enterprise-access's can-redeem gets,
+        and relays to learners) each row has exactly the base fields, even if its metadata records an approval.
+        """
+        self.set_up_admin()
+        self._spend(self.APPROVAL_METADATA)
+
+        rows = self._list(include_approval_details=include_approval_details)
+
+        assert rows
+        for row in rows:
+            if expect_approval_details:
+                assert list(row) == TransactionSerializer.Meta.fields + self.APPROVAL_FIELDS
+            else:
+                assert list(row) == TransactionSerializer.Meta.fields
+
+    def test_with_split_funding(self):
+        """
+        Both opt-ins together add both sets of fields, and each keeps its values.
+        """
+        self.set_up_admin()
+        _, transactions = self._create_split()
+        approved = self._spend(self.APPROVAL_METADATA)
+
+        rows = {row['uuid']: row for row in self._list(include_split_funding='true')}
+
+        assert set(rows) >= {str(transactions[1].uuid), str(approved.uuid)}
+        for row in rows.values():
+            assert list(row) == TransactionSerializer.Meta.fields + ['split_funding'] + self.APPROVAL_FIELDS
+        assert rows[str(transactions[1].uuid)]['split_funding']['split_record_uuid']
+        assert rows[str(transactions[1].uuid)]['approved_by'] is None
+        assert rows[str(approved.uuid)]['split_funding'] is None
+        assert rows[str(approved.uuid)]['approved_by'] == self.APPROVER_EMAIL
+        assert rows[str(approved.uuid)]['approved_on'] == self.APPROVED_ON
+
+    def test_learner_list_has_no_approval_details(self):
+        """
+        The learner-scoped v2 list shares the base view mixin but must keep the base serializer, even if asked.
+        """
+        self.set_up_learner()
+        spend = self._spend(self.APPROVAL_METADATA)
+
+        url = reverse('api:v2:transaction-user-list', args=[self.primary_subsidy.uuid])
+        response = self.client.get(url, {'include_approval_details': 'true'})
+
+        assert response.status_code == status.HTTP_200_OK
+        rows = response.json()['results']
+        assert [row['uuid'] for row in rows] == [str(spend.uuid)]
+        assert 'approved_by' not in rows[0]
+        assert 'approved_on' not in rows[0]
+
+    def test_query_count_does_not_grow_with_rows(self):
+        """
+        The details come from the row itself: many approved rows cost as many queries as one.
+        """
+        self.set_up_admin()
+        self._spend(self.APPROVAL_METADATA)
+        self._list()  # The first JWT-authenticated request also updates the user record.
+
+        with CaptureQueriesContext(connection) as one_row_queries:
+            self._list()
+        for _ in range(6):
+            self._spend(self.APPROVAL_METADATA)
+        with CaptureQueriesContext(connection) as many_rows_queries:
+            rows = self._list()
+
+        assert len(many_rows_queries) == len(one_row_queries)
+        assert sum(row['approved_by'] is not None for row in rows) == 7
+
+    def test_responses_match_the_documented_schema(self):
+        """
+        The admin list's OpenAPI schema documents the flag and the two fields as optional and nullable, since default
+        rows omit them (drf-spectacular would mark read-only fields as required), and matches both kinds of response.
+        """
+        schema = SchemaGenerator().get_schema(request=None, public=True)
+        components = schema['components']['schemas']
+        operation = schema['paths']['/api/v2/subsidies/{subsidy_uuid}/admin/transactions/']['get']
+        assert 'include_approval_details' in {parameter['name'] for parameter in operation['parameters']}
+        page_ref = operation['responses']['200']['content']['application/json']['schema']['$ref']
+        row_ref = components[page_ref.split('/')[-1]]['properties']['results']['items']['$ref']
+        row_schema = components[row_ref.split('/')[-1]]
+        for name in self.APPROVAL_FIELDS:
+            assert name not in row_schema['required']
+            assert row_schema['properties'][name]['nullable'] is True
+        assert row_schema['properties']['approved_on']['format'] == 'date-time'
+
+        self.set_up_admin()
+        self._spend(self.APPROVAL_METADATA)
+        self._spend()
+        for row in self._list(include_approval_details=None) + self._list():
+            assert set(row_schema['required']) <= set(row) <= set(row_schema['properties'])
+
+    @mock.patch('enterprise_subsidy.apps.subsidy.models.is_geag_fulfillment', return_value=False)
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.enterprise_client")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.price_for_content", return_value=1000)
+    @mock.patch("enterprise_subsidy.apps.content_metadata.api.ContentMetadataApi.get_content_summary")
+    @mock.patch("enterprise_subsidy.apps.subsidy.models.Subsidy.lms_user_client")
+    def test_approval_sent_on_redemption_is_listed(
+        self, mock_lms_user_client, mock_get_content_summary, _mock_price, mock_enterprise_client, _mock_is_geag,
+    ):
+        """
+        End to end: approved_by and approved_on in the metadata of a transaction create request are stored in
+        ``Transaction.metadata`` (not swallowed by a ledger function parameter) and come back from the list.
+        """
+        self.set_up_operator()
+        mock_lms_user_client.return_value.best_effort_user_data.return_value = {'email': 'learner@example.com'}
+        mock_enterprise_client.enroll.return_value = 'my-fulfillment-id'
+        content_key = 'course-v1:edX+test+course.1'
+        mock_get_content_summary.return_value = {
+            'content_uuid': content_key,
+            'content_key': content_key,
+            'content_title': 'edX: Test Course 1',
+            'source': 'edX',
+            'mode': 'verified',
+            'content_price': 1000,
+            'geag_variant_id': None,
+        }
+        url = reverse('api:v2:transaction-admin-list-create', args=[self.primary_subsidy.uuid])
+
+        response = self.client.post(url, {
+            'lms_user_id': STATIC_LMS_USER_ID,
+            'content_key': content_key,
+            'subsidy_access_policy_uuid': str(self.primary_policy_uuid),
+            'idempotency_key': 'approved-redemption-key',
+            'metadata': self.APPROVAL_METADATA,
+        })
+
+        assert response.status_code == status.HTTP_201_CREATED
+        stored = Transaction.objects.get(idempotency_key='approved-redemption-key')
+        assert stored.metadata == self.APPROVAL_METADATA
+        row = next(row for row in self._list() if row['uuid'] == str(stored.uuid))
+        assert (row['approved_by'], row['approved_on']) == (self.APPROVER_EMAIL, self.APPROVED_ON)

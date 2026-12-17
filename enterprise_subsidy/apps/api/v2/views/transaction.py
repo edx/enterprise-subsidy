@@ -33,8 +33,10 @@ from enterprise_subsidy.apps.api.v1.serializers import (
     TransactionSerializer
 )
 from enterprise_subsidy.apps.api.v2.serializers.transactions import (
+    TransactionAdminApprovalSerializer,
     TransactionAdminListItemSerializer,
-    TransactionAdminSerializer
+    TransactionAdminSerializer,
+    TransactionApprovalSerializer
 )
 from enterprise_subsidy.apps.fulfillment.api import FulfillmentException
 from enterprise_subsidy.apps.subsidy.api import get_subsidy_by_uuid
@@ -54,6 +56,8 @@ logger = logging.getLogger(__name__)
 
 # Query parameter that opts the admin transaction list in to ``split_funding``.
 INCLUDE_SPLIT_FUNDING_PARAM = 'include_split_funding'
+# Query parameter that opts the admin transaction list in to ``approved_by`` and ``approved_on``.
+INCLUDE_APPROVAL_DETAILS_PARAM = 'include_approval_details'
 
 
 class TransactionBaseViewMixin:
@@ -136,12 +140,26 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
         """
         return self.request.query_params.get(INCLUDE_SPLIT_FUNDING_PARAM, '').lower() == 'true'
 
+    @property
+    def include_approval_details(self):
+        """
+        Whether the request opted in to ``approved_by`` and ``approved_on`` with ``?include_approval_details=true``.
+        """
+        return self.request.query_params.get(INCLUDE_APPROVAL_DETAILS_PARAM, '').lower() == 'true'
+
     def get_serializer_class(self):
         if self.request.method.lower() == 'get':
-            # split_funding is opt-in. enterprise-access's can-redeem fetches a learner's transactions from this list
-            # and returns them to the learner as-is, so by default the list keeps today's shape and queries: learners
-            # must not see split details (KD-13, KD-14), and can-redeem must not pay for them (REQ-009).
-            return TransactionAdminSerializer if self.include_split_funding else TransactionSerializer
+            # split_funding and the approval details are opt-in. enterprise-access's can-redeem fetches a learner's
+            # transactions from this list and returns them to the learner as-is, so by default the list keeps today's
+            # shape and queries: learners must not see split details (KD-13, KD-14) or an admin's email, and
+            # can-redeem must not pay for them (REQ-009).
+            if self.include_split_funding and self.include_approval_details:
+                return TransactionAdminApprovalSerializer
+            if self.include_split_funding:
+                return TransactionAdminSerializer
+            if self.include_approval_details:
+                return TransactionApprovalSerializer
+            return TransactionSerializer
         if self.request.method.lower() == 'post':
             return TransactionCreationRequestSerializer
         return None
@@ -166,6 +184,14 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
                     'or null. Without it, transactions omit `split_funding`.'
                 ),
             ),
+            OpenApiParameter(
+                INCLUDE_APPROVAL_DETAILS_PARAM, OpenApiTypes.BOOL,
+                description=(
+                    'If true, each transaction includes `approved_by` (the approving admin\'s email) and '
+                    '`approved_on`, or null for both if the spend did not come from an approved request. '
+                    'Without it, transactions omit both.'
+                ),
+            ),
         ],
         responses={
             # Not TransactionAdminSerializer: its read-only split_funding would be documented as required.
@@ -186,6 +212,9 @@ class TransactionAdminListCreate(TransactionBaseViewMixin, generics.ListCreateAP
 
         Likewise, an `include_split_funding` query parameter set to `true` adds `split_funding` to each transaction.
         It is opt-in because enterprise-access relays this list's results to learners.
+
+        An `include_approval_details` query parameter set to `true` adds `approved_by` and `approved_on` to each
+        transaction, for the same reason.  They are null unless the spend came from an approved request.
         """
         return super().get(*args, **kwargs)
 

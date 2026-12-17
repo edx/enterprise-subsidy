@@ -4,6 +4,7 @@ V2 transaction serializers for the enterprise-subsidy API.
 import logging
 
 from django.db.models import Prefetch
+from django.utils.dateparse import parse_datetime
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -12,6 +13,11 @@ from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, Split
 from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
 
 logger = logging.getLogger(__name__)
+
+# Keys in ``Transaction.metadata`` where the redeeming caller (enterprise-access) records who approved the spend, and
+# when. See docs/references/transaction_approval_details.md.
+APPROVED_BY_METADATA_KEY = 'approved_by'
+APPROVED_ON_METADATA_KEY = 'approved_on'
 
 
 def _leg_subsidy(leg):
@@ -155,14 +161,85 @@ class TransactionAdminSerializer(TransactionSerializer):
         return SplitFundingSerializer(record, context=self.context).data
 
 
+class ApprovalDetailsSerializerMixin(serializers.Serializer):  # pylint: disable=abstract-method
+    """
+    Adds ``approved_by`` and ``approved_on``, which the redeeming caller records in ``Transaction.metadata`` when the
+    spend came from an approved request. Metadata is free-form, so a missing or wrongly typed value is returned as null
+    instead of failing the row. Reads only the row itself: no extra queries.
+    """
+    approved_by = serializers.SerializerMethodField(
+        help_text="Email of the admin who approved the request this spend came from. Null if it wasn't request-based.",
+    )
+    approved_on = serializers.SerializerMethodField(
+        help_text="When the request this spend came from was approved. Null if it wasn't request-based.",
+    )
+
+    @staticmethod
+    def _metadata_value(obj, key):
+        metadata = obj.metadata
+        return metadata.get(key) if isinstance(metadata, dict) else None
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_approved_by(self, obj) -> str | None:
+        """
+        The stored approver email, or None if it is missing or not a non-empty string.
+        """
+        value = self._metadata_value(obj, APPROVED_BY_METADATA_KEY)
+        return value if isinstance(value, str) and value else None
+
+    @extend_schema_field(serializers.DateTimeField(allow_null=True))
+    def get_approved_on(self, obj) -> str | None:
+        """
+        The stored ISO 8601 string, normalized like ``created`` and ``modified`` (UTC, ``Z`` suffix; a timestamp with
+        no offset is read as UTC). Anything that isn't a valid timestamp is null.
+        """
+        value = self._metadata_value(obj, APPROVED_ON_METADATA_KEY)
+        if not isinstance(value, str):
+            return None
+        try:
+            approved_on = parse_datetime(value)
+        except ValueError:  # well-formed, but not a real date (e.g. month 13)
+            return None
+        if approved_on is None:
+            return None
+        return serializers.DateTimeField().to_representation(approved_on)
+
+
+class TransactionApprovalSerializer(ApprovalDetailsSerializerMixin, TransactionSerializer):
+    """
+    Admin-only Transaction serializer, used by the v2 admin transaction list when a request opts in with
+    ``?include_approval_details=true``.  Adds ``approved_by`` and ``approved_on``.
+
+    Opt-in for the same reason as ``split_funding``: enterprise-access's can-redeem reads this list and returns the
+    transactions to learners, who must not see an admin's email.
+    """
+    class Meta(TransactionSerializer.Meta):
+        """
+        Meta class for TransactionApprovalSerializer.
+        """
+        fields = TransactionSerializer.Meta.fields + ['approved_by', 'approved_on']
+
+
+class TransactionAdminApprovalSerializer(ApprovalDetailsSerializerMixin, TransactionAdminSerializer):
+    """
+    For a request that opts in to both ``split_funding`` and the approval details.
+    """
+    class Meta(TransactionAdminSerializer.Meta):
+        """
+        Meta class for TransactionAdminApprovalSerializer.
+        """
+        fields = TransactionAdminSerializer.Meta.fields + ['approved_by', 'approved_on']
+
+
 class TransactionAdminListItemSerializer(TransactionSerializer):
     """
     Documents one row of the v2 admin transaction list in the OpenAPI schema. It never serializes data.
 
     Rows have the base ``TransactionSerializer`` fields, plus ``split_funding`` only when the request passes
-    ``include_split_funding=true``. drf-spectacular marks read-only fields as required, so documenting the list with
-    ``TransactionAdminSerializer`` would make ``split_funding`` required although default rows omit it. Here it is
-    declared as an optional, nullable field instead.
+    ``include_split_funding=true``, and ``approved_by`` and ``approved_on`` only when it passes
+    ``include_approval_details=true``. drf-spectacular marks read-only fields as required, so documenting the list with
+    ``TransactionAdminSerializer`` would make them required although default rows omit them. Here they are declared as
+    optional, nullable fields instead.
     """
     split_funding = SplitFundingSerializer(
         required=False,
@@ -173,8 +250,25 @@ class TransactionAdminListItemSerializer(TransactionSerializer):
         ),
     )
 
+    approved_by = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "Only present when the request passes include_approval_details=true. Email of the admin who approved the "
+            "request this spend came from; null if it wasn't request-based."
+        ),
+    )
+    approved_on = serializers.DateTimeField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "Only present when the request passes include_approval_details=true. When the request this spend came "
+            "from was approved; null if it wasn't request-based."
+        ),
+    )
+
     class Meta(TransactionSerializer.Meta):
         """
         Meta class for TransactionAdminListItemSerializer.
         """
-        fields = TransactionSerializer.Meta.fields + ['split_funding']
+        fields = TransactionSerializer.Meta.fields + ['split_funding', 'approved_by', 'approved_on']
