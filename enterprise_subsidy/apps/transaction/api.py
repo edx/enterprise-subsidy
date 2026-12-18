@@ -6,9 +6,10 @@ from datetime import datetime
 from typing import Optional
 
 import requests
+from django.db import IntegrityError
 from django.utils import timezone
 from openedx_ledger.api import reverse_full_transaction
-from openedx_ledger.models import TransactionStateChoices
+from openedx_ledger.models import Reversal, TransactionStateChoices
 
 from enterprise_subsidy.apps.api_client.enterprise import EnterpriseApiClient
 from enterprise_subsidy.apps.core.event_bus import send_transaction_reversed_event
@@ -106,18 +107,51 @@ def cancel_transaction_external_fulfillment(transaction) -> None:
         )
 
 
-def reverse_transaction(transaction, unenroll_time: Optional[datetime] = None):
+def reverse_full_transaction_once(transaction, idempotency_key) -> Optional[Reversal]:
+    """
+    Reverse ``transaction`` in full, unless another path reverses it at the same moment (TR-18).
+
+    openedx-ledger's ``reverse_full_transaction()`` takes no lock, and each path (the unenrollment handler, the hourly
+    command, the split refund cascade, the admin's "Unenroll & Refund") uses its own idempotency key. So when two paths
+    reverse one transaction at once, the second write violates ``Reversal``'s one-to-one constraint. The transaction
+    is then reversed, as the caller wanted, so that ``IntegrityError`` is logged and swallowed. Any other
+    ``IntegrityError`` (the transaction still has no reversal) is raised.
+
+    Returns:
+        The reversal written, or None if another path's reversal won.
+    """
+    # reverse_full_transaction() is durable, so this never runs inside an outer atomic(); don't wrap it in one.
+    try:
+        return reverse_full_transaction(transaction=transaction, idempotency_key=idempotency_key)
+    except IntegrityError:
+        # The failed write has rolled back and this read runs in autocommit, so it sees the reversal the other
+        # path committed, at READ COMMITTED (Django's MySQL default) or REPEATABLE READ.
+        existing_reversal = Reversal.objects.filter(transaction=transaction).first()
+        if existing_reversal is None:
+            raise
+        logger.info(
+            '[REVERSAL_RACE] Transaction %s was reversed by another path at the same moment (reversal %s, key %s), '
+            'so the reversal with key %s was not written.',
+            transaction.uuid, existing_reversal.uuid, existing_reversal.idempotency_key, idempotency_key,
+        )
+        return None
+
+
+def reverse_transaction(transaction, unenroll_time: Optional[datetime] = None) -> Optional[Reversal]:
     """
     Creates a reversal for the provided transaction.
+
+    Returns:
+        The reversal, or None if another path reversed the transaction at the same moment. That path's reversal has
+        already sent the reversed event, so it isn't sent again.
     """
     idempotency_key = generate_transaction_reversal_idempotency_key(
         transaction.fulfillment_identifier,
         unenroll_time or timezone.now(),
     )
-    reversal = reverse_full_transaction(
-        transaction=transaction,
-        idempotency_key=idempotency_key,
-    )
+    reversal = reverse_full_transaction_once(transaction, idempotency_key)
+    if reversal is None:
+        return None
     transaction.refresh_from_db()
     send_transaction_reversed_event(transaction)
     return reversal

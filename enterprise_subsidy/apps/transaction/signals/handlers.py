@@ -227,7 +227,9 @@ def shared_handle_lc_enrollment_revoked(
         return False
 
     if not dry_run:
-        reverse_transaction(related_transaction, unenroll_time=enrollment_unenrolled_at)
+        if reverse_transaction(related_transaction, unenroll_time=enrollment_unenrolled_at) is None:
+            # Another path reversed it after the check above (TR-18); reverse_transaction() logged it.
+            return False
         logger.info(
             f"[REVOCATION_SUCCESSFULLY_REVERSED] Course run: {enrollment_course_run_key} is refundable for enterprise "
             f"customer user: {enterprise_course_enrollment.get('enterprise_customer_user')}. "
