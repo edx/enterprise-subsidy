@@ -19,6 +19,7 @@ from enterprise_subsidy.apps.subsidy.models import (
     RevenueCategoryChoices,
     Subsidy
 )
+from enterprise_subsidy.apps.transaction.constants import APPROVAL_METADATA_KEYS
 
 logger = getLogger(__name__)
 
@@ -178,10 +179,13 @@ class TransactionSerializer(serializers.ModelSerializer):
     @extend_schema_field(serializers.JSONField)
     def get_metadata(self, obj) -> dict:
         """
-        Properly serialize this json/dict
+        Properly serialize this json/dict, without the approval keys (``APPROVAL_METADATA_KEYS``).
         http://web.archive.org/web/20230427144910/https://romansorin.com/blog/using-djangos-jsonfield-you-probably-dont-need-it-heres-why
         """
-        return obj.metadata
+        metadata = obj.metadata
+        if isinstance(metadata, dict) and not APPROVAL_METADATA_KEYS.isdisjoint(metadata):
+            return {key: value for key, value in metadata.items() if key not in APPROVAL_METADATA_KEYS}
+        return metadata
 
     @extend_schema_field(serializers.ChoiceField(UnitChoices.CHOICES))
     def get_unit(self, obj) -> str:
