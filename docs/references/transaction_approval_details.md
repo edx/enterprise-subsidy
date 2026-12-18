@@ -31,14 +31,20 @@ So a transaction made before enterprise-access started sending them has `null` f
   (`TransactionAdminApprovalSerializer`).
 - **`metadata` never shows the two keys.** Learners read `metadata`: their own transaction list, and enterprise-access
   returns the create response and the admin list rows to them (redeem, can-redeem). So
-  `TransactionSerializer.get_metadata()` removes `APPROVAL_METADATA_KEYS` from every response. Django admin still shows
-  the stored metadata.
+  `TransactionSerializer.get_metadata()` removes `APPROVAL_METADATA_KEYS` (defined in `transaction/constants.py`) from
+  every response. Django admin still shows the stored metadata.
 - **Metadata is free-form and set by the caller.** This service doesn't verify the two keys. Operators create
   transactions, and enterprise-access is expected to set them only from its own approval record, never from metadata
-  a learner sent. A missing, null, empty or wrongly typed value is returned as `null` rather than failing the page.
+  a learner sent. A missing, null, empty or wrongly typed value is returned as `null` rather than failing the page,
+  and so is a timestamp that is not a real date or is out of range once converted to UTC (DRF raises its own
+  `ValidationError` for that, so `get_approved_on()` catches both it and `ValueError`).
   A timestamp with no offset is read as UTC, and one that isn't a valid date is `null`.
 - **The keys have to survive the ledger call.** `metadata` is splatted into `create_transaction(..., **metadata)`, so
   a key that matched one of its named parameters would silently set a column instead of landing in
   `Transaction.metadata` (see `deposit_metadata.md`). `approved_by` and `approved_on` are not parameters.
   `test_approval_sent_on_redemption_is_listed` guards this end to end.
+- **The approver's email outlives the admin's account.** It stays in `Transaction.metadata` (and the warehouse copy)
+  after that admin is retired, and this service has no retirement path for it. The planned ledger scrub (ENT-12467,
+  fix F5) must add `metadata.approved_by`: it is the reviewer's email, so a scrub keyed on the transaction's
+  `lms_user_id` won't find it.
 - **No extra queries.** The values come from the row itself, so unlike `split_funding` there is nothing to prefetch.

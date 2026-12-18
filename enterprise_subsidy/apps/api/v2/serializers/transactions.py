@@ -8,11 +8,8 @@ from django.utils.dateparse import parse_datetime
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from enterprise_subsidy.apps.api.v1.serializers import (
-    APPROVED_BY_METADATA_KEY,
-    APPROVED_ON_METADATA_KEY,
-    TransactionSerializer
-)
+from enterprise_subsidy.apps.api.v1.serializers import TransactionSerializer
+from enterprise_subsidy.apps.transaction.constants import APPROVED_BY_METADATA_KEY, APPROVED_ON_METADATA_KEY
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentLeg, SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.utils import is_transaction_reversed
 
@@ -197,7 +194,9 @@ class ApprovalDetailsSerializerMixin(serializers.Serializer):  # pylint: disable
             return None
         try:  # parse_datetime() returns None for a malformed value, and to_representation() maps that to None
             return serializers.DateTimeField().to_representation(parse_datetime(value))
-        except ValueError:  # well-formed, but not a real date (e.g. month 13)
+        except (ValueError, serializers.ValidationError):
+            # Not a real date (e.g. month 13), or one DRF rejects as out of range once converted to UTC
+            # (e.g. 0001-01-01T00:00:00+05:00). Either way, don't fail the whole page.
             return None
 
 

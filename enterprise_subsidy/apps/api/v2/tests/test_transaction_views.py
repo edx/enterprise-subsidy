@@ -1950,6 +1950,9 @@ class TransactionAdminListApprovalDetailsTests(SplitFundingTestMixin, APITestMix
         ({'approved_by': APPROVER_EMAIL, 'approved_on': 'yesterday'}, APPROVER_EMAIL, None),
         # Well-formed but not a real date.
         ({'approved_by': APPROVER_EMAIL, 'approved_on': '2026-13-45T00:00:00Z'}, APPROVER_EMAIL, None),
+        # A real date at the edge of the range that overflows once converted to UTC (DRF raises its own error).
+        ({'approved_by': APPROVER_EMAIL, 'approved_on': '0001-01-01T00:00:00+05:00'}, APPROVER_EMAIL, None),
+        ({'approved_by': APPROVER_EMAIL, 'approved_on': '9999-12-31T23:59:59-05:00'}, APPROVER_EMAIL, None),
     )
     @ddt.unpack
     def test_values_are_validated_and_normalized(self, metadata, expected_approved_by, expected_approved_on):
