@@ -1,7 +1,7 @@
 """
 Read-only helpers that find split enrollments needing attention and decide what reconciliation would do with them.
 
-Phase 1a only reports. The --fix rules that act on these decisions are separate work; see
+The --fix rules that act on these decisions are in reconciliation_fix.py; see
 docs/references/split_enrollment_records.md.
 """
 from collections import defaultdict

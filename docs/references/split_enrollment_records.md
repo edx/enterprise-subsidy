@@ -168,9 +168,10 @@ to `listen_for_transaction_reversal()` in `apps/transaction/signals/handlers.py`
   the split first. Both end `reversed`; `SplitRefundCascadeCommitTests` covers the production order with real commits.
 
 ## Reconciliation (`reconcile_split_enrollments`)
-**ENT-12420.** A management command that finds split enrollments needing attention and logs what reconciliation would
-do with each. Phase 1a only reports: `--fix` raises unless `ENABLE_SPLIT_RECONCILIATION_FIX` is set, and its rules
-aren't implemented yet. The logic lives in `apps/transaction/reconciliation.py`, so the `--fix` work can reuse it.
+**ENT-12420, ENT-12433.** A management command that finds split enrollments needing attention and logs what
+reconciliation would do with each. Selection and actions live in `apps/transaction/reconciliation.py`. The `--fix`
+rules are in `apps/transaction/reconciliation_fix.py` (ENT-12433; see "`--fix` rules" below), but the command doesn't
+run them yet: `--fix` still raises.
 
 ```
 ./manage.py reconcile_split_enrollments [--record <uuid>] [--max-records 200]
@@ -207,6 +208,20 @@ A `reversing` record's action is `reverse_remaining_legs`, which `--fix` will ca
 per action, and exits non-zero if any record errored. It never writes and never calls `create_transaction()`: the
 ledger checks the balance before its idempotency lookup, so re-creating a leg that drained its ledger would raise
 instead of returning the leg.
+
+### `--fix` rules (ENT-12433)
+`--fix` acts only on `stale_pending` records. edx-enterprise's fulfillment F decides. Before the enroll may have
+happened, the split fails all legs; after it, it only rolls forward (KD-3).
+
+| Action | What `--fix` does | Outcome |
+|---|---|---|
+| `fail_all_legs` | rolls back every created or pending leg, then fails the record | `failed` |
+| anything else, or any check below fails | changes nothing; logs `[P1] SPLIT_RECONCILIATION_MANUAL_REVIEW` with the reason | `manual_review` |
+
+Gotchas:
+- **Never fail legs when one is committed**: that would give the course away. It's a manual review instead.
+- **Every write is compare-and-set** (record still pending; legs re-read before each write), so a record that changed
+  under the run raises `ReconciliationConflict` and is left for the next run.
 
 **Gotcha:** the split redemption must create each leg's transaction with `split_leg_idempotency_key()` from
 `reconciliation.py`, or reconciliation can't find legs whose rows were never written.
