@@ -263,6 +263,24 @@ class EnterpriseApiClientTests(TestCase):
             enterprise_client.fetch_recent_unenrollments()
 
     @mock.patch('enterprise_subsidy.apps.api_client.base_oauth.OAuthAPIClient', return_value=mock.MagicMock())
+    def test_get_fulfillment(self, mock_oauth_client):
+        """
+        get_fulfillment returns edx-enterprise's fulfillment, and raises for an error, 404 included.
+        """
+        fulfillment_uuid = str(uuid4())
+        fulfillment = {'uuid': fulfillment_uuid, 'transaction_id': str(uuid4()), 'enterprise_course_enrollment': {}}
+        mock_oauth_client.return_value.get.return_value = MockResponse(fulfillment, 200)
+        enterprise_client = EnterpriseApiClient()
+
+        assert enterprise_client.get_fulfillment(fulfillment_uuid) == fulfillment
+        mock_oauth_client.return_value.get.assert_called_once_with(
+            os.path.join(EnterpriseApiClient.enterprise_subsidy_fulfillment_endpoint, f'{fulfillment_uuid}/'),
+        )
+        mock_oauth_client.return_value.get.return_value = MockResponse(None, 404)
+        with self.assertRaises(HTTPError):
+            enterprise_client.get_fulfillment(fulfillment_uuid)
+
+    @mock.patch('enterprise_subsidy.apps.api_client.base_oauth.OAuthAPIClient', return_value=mock.MagicMock())
     def test_successful_fetch_enterprise_data(self, mock_oauth_client):
         """
         Test the enterprise client's ability to handle successful api requests to fetch information on an enterprise

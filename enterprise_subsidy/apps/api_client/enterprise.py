@@ -209,6 +209,20 @@ class EnterpriseApiClient(BaseOAuthClient):
             raise
         return response.json()
 
+    def get_fulfillment(self, enterprise_fulfillment_uuid):
+        """
+        Fetches one subsidy fulfillment from edx-enterprise.
+
+        Returns:
+            dict: for a learner credit fulfillment, ``uuid``, ``transaction_id`` (the ledger transaction it holds) and
+            ``enterprise_course_enrollment`` (with ``course_id`` and ``unenrolled_at``, null while enrolled).
+        Raises:
+            requests.exceptions.HTTPError: for any non-2xx response, including 404 when no fulfillment has this uuid.
+        """
+        response = self.client.get(self.enterprise_fulfillment_url(enterprise_fulfillment_uuid))
+        response.raise_for_status()
+        return response.json()
+
     def cancel_fulfillment(self, enterprise_fulfillment_uuid):
         """
         Calls the Platform Enterprise Subsidy Enrollment API to cancel an enrollment.
