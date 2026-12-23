@@ -100,10 +100,10 @@ def select_stale_reversing(now, records=None):
     ).order_by('created')
 
 
-def select_duplicate_live_redemptions(now, records=None):
+def select_duplicate_live_redemptions(now, records=None, window=DUPLICATE_WINDOW):
     """
-    Live splits created within DUPLICATE_WINDOW whose enrollment also has another live redemption, mapped to the
-    uuids of those other live transactions: {record: [transaction uuid, ...]}, in record creation order. A failed or
+    Live splits created within ``window`` (None: any age) whose enrollment also has another live redemption, mapped to
+    the uuids of those other live transactions: {record: [transaction uuid, ...]}, in record creation order. A failed or
     reversed split no longer holds its enrollment, so a later redemption of it is expected, not a duplicate.
 
     This is the only implementation of the rule. It uses two queries however many splits there are: the recent live
@@ -111,7 +111,10 @@ def select_duplicate_live_redemptions(now, records=None):
     only narrows the rows (on MySQL it compares content keys case-insensitively).
     """
     records = SplitEnrollmentRecord.objects.all() if records is None else records
-    recent_live = list(records.filter(is_live=True, created__gte=now - DUPLICATE_WINDOW).order_by('created'))
+    recent_live = records.filter(is_live=True)
+    if window is not None:
+        recent_live = recent_live.filter(created__gte=now - window)
+    recent_live = list(recent_live.order_by('created'))
     if not recent_live:
         return {}
 
@@ -142,6 +145,14 @@ def select_duplicate_live_redemptions(now, records=None):
         if others:
             duplicates[record] = others
     return duplicates
+
+
+def other_live_redemptions(record):
+    """
+    The uuids of every other live ledger transaction for this live record's enrollment, at any age.
+    """
+    records = SplitEnrollmentRecord.objects.filter(uuid=record.uuid)
+    return select_duplicate_live_redemptions(None, records, window=None).get(record, [])
 
 
 def find_legs(record):

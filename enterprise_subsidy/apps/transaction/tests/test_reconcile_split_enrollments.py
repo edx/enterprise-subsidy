@@ -348,7 +348,6 @@ class ReconcileSplitEnrollmentsCommandTests(ReconciliationTestMixin, TestCase):
             (['--max-records', '0'], False, 'must be at least 1'),
             (['--max-records', '-1'], False, 'must be at least 1'),
             (['--fix'], False, '--fix is disabled'),
-            (['--fix'], True, 'not implemented'),
         ]
         for args, fix_enabled, message in cases:
             with override_settings(ENABLE_SPLIT_RECONCILIATION_FIX=fix_enabled), \

@@ -109,13 +109,15 @@ class EnterpriseApiClient(BaseOAuthClient):
                 )
             raise exc
 
-    def enroll(self, lms_user_id, course_run_key, ledger_transaction):
+    def enroll(self, lms_user_id, course_run_key, ledger_transaction, force_enrollment=False):
         """
         Creates a single subsidy enrollment in a course run for an enterprise learner from a subsidy transaction.
         Arguments:
             lms_user_id (int): lms_user_id of the learner to be enrolled
             course_run_key (str): Course run key value of the course run to be enrolled in
             ledger_transaction (openedx_ledger.models.Transaction): the Transaction returned from the ledger
+            force_enrollment (bool): bypass the enrollment deadline, as the transaction's ``allow_late_enrollment``
+                metadata also does.
         Returns:
             reference_id (str): EnterpriseCourseEnrollment reference id for ledger transaction confirmation
         Raises:
@@ -132,7 +134,9 @@ class EnterpriseApiClient(BaseOAuthClient):
         }
         # If late enrollment has been enabled for this transaction, inform the enterprise bulk enroll endpoint to bypass
         # any enrollment deadline validation.
-        if ledger_transaction.metadata and ledger_transaction.metadata.get('allow_late_enrollment', False):
+        if force_enrollment or (
+            ledger_transaction.metadata and ledger_transaction.metadata.get('allow_late_enrollment', False)
+        ):
             enrollment_info['force_enrollment'] = True
         customer_uuid = ledger_transaction.ledger.subsidy.enterprise_customer_uuid
         response = self.bulk_enroll_enterprise_learners(customer_uuid, [enrollment_info])

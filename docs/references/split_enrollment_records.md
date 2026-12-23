@@ -169,12 +169,12 @@ to `listen_for_transaction_reversal()` in `apps/transaction/signals/handlers.py`
 
 ## Reconciliation (`reconcile_split_enrollments`)
 **ENT-12420, ENT-12433.** A management command that finds split enrollments needing attention and logs what
-reconciliation would do with each. Selection and actions live in `apps/transaction/reconciliation.py`. The `--fix`
-rules are in `apps/transaction/reconciliation_fix.py` (ENT-12433; see "`--fix` rules" below), but the command doesn't
-run them yet: `--fix` still raises.
+reconciliation would do with each. Selection and actions live in `apps/transaction/reconciliation.py`. `--fix`
+(ENT-12433, `apps/transaction/reconciliation_fix.py`) settles stale pending splits; it raises unless
+`ENABLE_SPLIT_RECONCILIATION_FIX` is set. See "`--fix` rules" below.
 
 ```
-./manage.py reconcile_split_enrollments [--record <uuid>] [--max-records 200]
+./manage.py reconcile_split_enrollments [--fix] [--record <uuid>] [--max-records 200]
 ```
 
 It selects, in this order (the duplicate check runs first so a backlog of stale records under `--max-records` can't
@@ -203,32 +203,39 @@ action:
 | any `committed` leg with no `fulfillment_identifier` | `manual_review` (step 7 saves F before any commit, so this breaks the contract) |
 | a leg missing next to pending or committed ones, `committed` next to `created`, a reversed leg, or anything else | `manual_review` (a missing leg there likely exists but wasn't found, so it's unknown whether the enroll happened; a committed leg means the enroll happened, so failing the others would lose credit) |
 
-A `reversing` record's action is `reverse_remaining_legs`, which `--fix` will carry out with the refund cascade's
+A `reversing` record's action is `reverse_remaining_legs`, for ENT-12434 to carry out with the refund cascade's
 `refund_split_legs()` (except for legs no path can reverse; see "Refund cascade"). Each run logs counts per rule and
-per action, and exits non-zero if any record errored. It never writes and never calls `create_transaction()`: the
-ledger checks the balance before its idempotency lookup, so re-creating a leg that drained its ledger would raise
-instead of returning the leg.
+per action, and exits non-zero if any record errored. A dry run never writes. Neither mode calls
+`create_transaction()`: the ledger checks the balance before its idempotency lookup, so re-creating a leg that drained
+its ledger would raise instead of returning the leg.
 
 ### `--fix` rules (ENT-12433)
-`--fix` acts only on `stale_pending` records. edx-enterprise's fulfillment F decides, read with
+`--fix` acts only on `stale_pending` records. Duplicates and `reversing` records are still only reported (outcomes
+`no_action_duplicate`, `no_action_reversing`; ENT-12434 owns them). edx-enterprise's fulfillment F decides, read with
 `EnterpriseApiClient.get_fulfillment()`. Before the enroll may have happened, the split fails all legs; after it, it
 only rolls forward (KD-3).
 
 | Action | What `--fix` does | Outcome |
 |---|---|---|
 | `fail_all_legs` | rolls back every created or pending leg, then fails the record | `failed` |
+| `resend_enroll_to_learn_fulfillment` | re-sends the enroll with leg 1's transaction id and `force_enrollment`, saves F, then settles as below. A definitive 4xx fails the legs and record | `failed`, or as below |
 | `verify_fulfillment_then_commit`, `commit_remaining_legs` | F holds leg 1: commits the pending legs with F, then the record. If F's enrollment has `unenrolled_at`, it then runs `shared_handle_lc_enrollment_revoked()` for leg 1 (refund window applies; the cascade refunds the other legs). F holds another transaction: fails the legs and record | `committed`, `committed_then_refunded`, `committed_unenrolled_not_refunded`, `failed` |
 | anything else, or any check below fails | changes nothing; logs `[P1] SPLIT_RECONCILIATION_MANUAL_REVIEW` with the reason | `manual_review` |
 
-An outcome that stays unknown (a 5xx, a timeout, or any error but a 404 when reading F) is raised: the record stays
-pending and is tried on the next run.
+An outcome that stays unknown (5xx, timeout, malformed enroll response, or a 401/403/408/429, which say nothing about
+the enrollment) is raised: the record stays pending, counts as an error, and is tried on the next run. Each settled
+record's state, F and legs are logged after the fix, and the run summary adds counts per outcome. Re-running is a
+no-op: settled records are no longer selected.
 
 Gotchas:
+- **edx-enterprise re-links an existing fulfillment to whatever transaction id it is sent**, even an active one
+  (`reactivate()` overwrites `transaction_id`). So `--fix` never re-sends the enroll while another live transaction
+  exists for the learner and course (`other_live_redemptions()`, no time window); that's a manual review.
 - **The fulfillment GET has no `is_revoked`.** Revoked means `enterprise_course_enrollment.unenrolled_at` is set. It
   also needs `enterprise.can_access_admin_dashboard` (or staff) for the subsidy worker's OAuth user.
 - **Never fail legs when one is committed**: that would give the course away. It's a manual review instead.
-- **Every write is compare-and-set** (record still pending; legs re-read before each write), so a record that changed
-  under the run raises `ReconciliationConflict` and is left for the next run.
+- **Every write is compare-and-set** (record still pending, F still empty; legs re-read before each write), so a
+  record that changed under the run raises `ReconciliationConflict` and is left for the next run.
 
 **Gotcha:** the split redemption must create each leg's transaction with `split_leg_idempotency_key()` from
 `reconciliation.py`, or reconciliation can't find legs whose rows were never written.

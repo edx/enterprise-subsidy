@@ -10,17 +10,26 @@ from unittest import mock
 
 import ddt
 import pytest
+from django.core.management import CommandError, call_command
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from openedx_ledger.models import Reversal, Transaction, TransactionStateChoices
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError, ReadTimeout
 
-from enterprise_subsidy.apps.api_client.enterprise import EnterpriseApiClient
+from enterprise_subsidy.apps.api_client.enterprise import EnrollmentException, EnterpriseApiClient
 from enterprise_subsidy.apps.transaction import reconciliation, reconciliation_fix
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentStates
-from enterprise_subsidy.apps.transaction.tests.test_reconcile_split_enrollments import ReconciliationTestMixin
+from enterprise_subsidy.apps.transaction.tests.test_reconcile_split_enrollments import (
+    COMMAND_MODULE,
+    NOW,
+    ReconciliationTestMixin
+)
 from test_utils.utils import MockResponse
 
 FULFILLMENT_UUID = '3b1c2f7e-5d4a-4f6b-9c8d-0e1f2a3b4c5d'
+FIX_LOGGER = 'enterprise_subsidy.apps.transaction.reconciliation_fix'
 PENDING = TransactionStateChoices.PENDING
 CREATED = TransactionStateChoices.CREATED
 COMMITTED = TransactionStateChoices.COMMITTED
@@ -127,6 +136,61 @@ class FixPendingRecordTests(FixTestMixin, TestCase):
         assert self.mock_event_bus.send_transaction_failed_event.call_count == sum(1 for s in leg_states if s)
         self.mock_enroll.assert_not_called()
         self.mock_get_fulfillment.assert_not_called()
+
+    def test_resend_enroll_learns_the_fulfillment_and_commits(self):
+        record, legs = self.make_pending([PENDING, PENDING])
+        self.mock_get_fulfillment.return_value = self.fulfillment(legs[0])
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_COMMITTED
+
+        self.mock_enroll.assert_called_once_with(
+            self.lms_user_id, self.content_key, legs[0], force_enrollment=True,
+        )
+        self.mock_get_fulfillment.assert_called_once_with(FULFILLMENT_UUID)
+        self.assert_states(record, SplitEnrollmentStates.COMMITTED, [COMMITTED, COMMITTED], FULFILLMENT_UUID)
+        self.assert_legs_committed_with_fulfillment(legs)
+        assert self.mock_event_bus.send_transaction_committed_event.call_count == 2
+
+    @ddt.data(400, 404, 409, 422)
+    def test_resend_enroll_refused_fails_the_split(self, status_code):
+        record, _ = self.make_pending([PENDING, PENDING])
+        self.mock_enroll.side_effect = http_error(status_code)
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_FAILED
+
+        self.assert_states(
+            record, SplitEnrollmentStates.FAILED, [FAILED, FAILED],
+            failure_reason=reconciliation_fix.FAILURE_ENROLLMENT_REJECTED,
+        )
+        self.mock_get_fulfillment.assert_not_called()
+
+    @ddt.data(
+        http_error(500), http_error(401), http_error(403), http_error(408), http_error(429),
+        ReadTimeout(), RequestsConnectionError(), EnrollmentException('no successes'),
+    )
+    def test_resend_enroll_with_an_unknown_outcome_raises_and_changes_nothing(self, error):
+        record, _ = self.make_pending([PENDING, PENDING])
+        self.mock_enroll.side_effect = error
+
+        with pytest.raises(type(error)):
+            self.fix(record)
+
+        self.assert_states(record, SplitEnrollmentStates.PENDING, [PENDING, PENDING])
+
+    def test_resend_enroll_is_never_sent_while_another_redemption_is_live(self):
+        """
+        edx-enterprise would re-link the enrollment to leg 1, taking it from the other live redemption.
+        """
+        record, _ = self.make_pending([PENDING, PENDING])
+        other = self.make_single_redemption(subsidy=self.subsidies[1])
+
+        with self.assertLogs(FIX_LOGGER, level='ERROR') as logs:
+            assert self.fix(record) == reconciliation_fix.OUTCOME_MANUAL_REVIEW
+
+        assert f'[P1] SPLIT_RECONCILIATION_MANUAL_REVIEW record={record.uuid}' in logs.output[0]
+        assert str(other.uuid) in logs.output[0]
+        self.mock_enroll.assert_not_called()
+        self.assert_states(record, SplitEnrollmentStates.PENDING, [PENDING, PENDING])
 
     @ddt.data(
         # F saved, every leg pending: the commit failed before any leg was committed.
@@ -251,6 +315,7 @@ class FixPendingRecordTests(FixTestMixin, TestCase):
     def test_never_creates_a_transaction(self):
         cases = [
             ([CREATED, None], None, None),
+            ([PENDING, PENDING], None, 0),
             ([COMMITTED, PENDING], FULFILLMENT_UUID, 0),
         ]
         with mock.patch('openedx_ledger.api.create_transaction') as ledger_create, \
@@ -301,3 +366,74 @@ class RevokedFulfillmentCascadeTests(FixTestMixin, TestCase):
             assert Reversal.objects.get(transaction_id=leg.uuid).state == COMMITTED
         assert set(Transaction.objects.filter(uuid__in=[leg.uuid for leg in legs]).values_list(
             'state', flat=True)) == {COMMITTED}
+
+
+@override_settings(ENABLE_SPLIT_RECONCILIATION_FIX=True)
+@mock.patch(f'{COMMAND_MODULE}.localized_utcnow', return_value=NOW)
+class ReconcileSplitEnrollmentsFixCommandTests(FixTestMixin, TestCase):
+    """
+    reconcile_split_enrollments --fix: settles stale pending splits, leaves the rest alone, and can be re-run.
+    """
+    def run_fix(self):
+        with self.assertLogs(COMMAND_MODULE, level='INFO') as logs:
+            call_command('reconcile_split_enrollments', '--fix')
+        return '\n'.join(logs.output)
+
+    def test_settles_stale_pending_records_and_a_rerun_is_a_no_op(self, _):
+        never_enrolled, _ = self.make_pending([CREATED, None])
+        self.content_key = 'course-v1:edX+ResendX+2026'
+        resend, legs = self.make_pending([PENDING, PENDING])
+        self.mock_get_fulfillment.return_value = self.fulfillment(legs[0])
+
+        output = self.run_fix()
+
+        assert f'[FIX] record={resend.uuid} state=pending' in output
+        assert f"actions=['{reconciliation.ACTION_RESEND_ENROLL}']" in output
+        assert (
+            f'[FIX] record={resend.uuid} outcome={reconciliation_fix.OUTCOME_COMMITTED} state=committed '
+            f'fulfillment_identifier={FULFILLMENT_UUID}'
+        ) in output
+        assert f'[FIX] record={never_enrolled.uuid} outcome={reconciliation_fix.OUTCOME_FAILED} state=failed' in output
+        assert "outcomes={'committed': 1, 'failed': 1}, errors=0" in output
+
+        with CaptureQueriesContext(connection) as queries:
+            output = self.run_fix()
+
+        assert '0 record(s) selected' in output
+        assert not [q for q in queries.captured_queries if q['sql'].split()[0].upper() in ('INSERT', 'UPDATE')]
+        self.mock_enroll.assert_called_once()
+
+    def test_duplicates_and_reversing_records_are_only_reported(self, _):
+        duplicate, _ = self.make_pending([PENDING, PENDING])
+        self.make_single_redemption()
+        reversing = self.make_record(state=SplitEnrollmentStates.REVERSING, created_ago=timedelta(days=1),
+                                     lms_user_id=7)
+
+        output = self.run_fix()
+
+        assert f'[P1] SPLIT_RECONCILIATION_DUPLICATE_LIVE_REDEMPTION record={duplicate.uuid}' in output
+        assert (
+            f"outcomes={{'{reconciliation_fix.OUTCOME_NO_ACTION_DUPLICATE}': 1, "
+            f"'{reconciliation_fix.OUTCOME_NO_ACTION_REVERSING}': 1}}"
+        ) in output
+        self.assert_states(duplicate, SplitEnrollmentStates.PENDING, [PENDING, PENDING])
+        reversing.refresh_from_db()
+        assert reversing.state == SplitEnrollmentStates.REVERSING
+        self.mock_enroll.assert_not_called()
+
+    def test_an_error_is_counted_leaves_the_record_pending_and_the_run_goes_on(self, _):
+        unknown, _ = self.make_pending([PENDING, PENDING])
+        self.mock_enroll.side_effect = http_error(503)
+        self.content_key = 'course-v1:edX+OtherX+2026'
+        never_enrolled, _ = self.make_pending([None, None])
+
+        with self.assertLogs(COMMAND_MODULE, level='INFO') as logs, \
+                pytest.raises(CommandError, match='1 split enrollment record'):
+            call_command('reconcile_split_enrollments', '--fix')
+
+        output = '\n'.join(logs.output)
+        assert f'[FIX] Failed to reconcile split enrollment record {unknown.uuid}' in output
+        assert "outcomes={'failed': 1}, errors=1" in output
+        self.assert_states(unknown, SplitEnrollmentStates.PENDING, [PENDING, PENDING])
+        never_enrolled.refresh_from_db()
+        assert never_enrolled.state == SplitEnrollmentStates.FAILED
