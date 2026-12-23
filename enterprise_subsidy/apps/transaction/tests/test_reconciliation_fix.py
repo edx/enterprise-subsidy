@@ -2,26 +2,33 @@
 Tests for the --fix rules of split enrollment reconciliation (reconciliation_fix.py): one or more tests per row of the
 spec's decision table for a stale pending split.
 
-edx-enterprise is mocked at the client methods (enroll); the ledger and the records are real.
+edx-enterprise is mocked at the client methods (enroll, get_fulfillment); the ledger, the records and, in
+RevokedFulfillmentCascadeTests, the revoke handler and the refund cascade are real.
 """
 from datetime import timedelta
 from unittest import mock
 
 import ddt
 import pytest
-from django.test import TestCase
-from openedx_ledger.models import TransactionStateChoices
+from django.test import TestCase, override_settings
+from openedx_ledger.models import Reversal, Transaction, TransactionStateChoices
+from requests.exceptions import HTTPError, ReadTimeout
 
 from enterprise_subsidy.apps.api_client.enterprise import EnterpriseApiClient
 from enterprise_subsidy.apps.transaction import reconciliation, reconciliation_fix
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentStates
 from enterprise_subsidy.apps.transaction.tests.test_reconcile_split_enrollments import ReconciliationTestMixin
+from test_utils.utils import MockResponse
 
 FULFILLMENT_UUID = '3b1c2f7e-5d4a-4f6b-9c8d-0e1f2a3b4c5d'
 PENDING = TransactionStateChoices.PENDING
 CREATED = TransactionStateChoices.CREATED
 COMMITTED = TransactionStateChoices.COMMITTED
 FAILED = TransactionStateChoices.FAILED
+
+
+def http_error(status_code):
+    return HTTPError(response=MockResponse(None, status_code))
 
 
 class FixTestMixin(ReconciliationTestMixin):
@@ -33,21 +40,41 @@ class FixTestMixin(ReconciliationTestMixin):
         self.mock_oauth_client = self._patch(mock.patch('enterprise_subsidy.apps.api_client.base_oauth.OAuthAPIClient'))
         self.mock_event_bus = self._patch(mock.patch('enterprise_subsidy.apps.subsidy.models.event_bus'))
         self.mock_enroll = self._patch(mock.patch.object(EnterpriseApiClient, 'enroll', return_value=FULFILLMENT_UUID))
+        self.mock_get_fulfillment = self._patch(mock.patch.object(EnterpriseApiClient, 'get_fulfillment'))
 
     def _patch(self, patcher):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def make_pending(self, leg_states, fulfillment_identifier=None):
+    def make_pending(self, leg_states, fulfillment_identifier=None, leg_1_fulfillment=None):
         """
-        A stale pending record with one leg per given state (None: no leg).
+        A stale pending record with one leg per given state (None: no leg). Leg 1 carries ``leg_1_fulfillment``.
         """
         record = self.make_record(created_ago=timedelta(minutes=30), fulfillment_identifier=fulfillment_identifier)
         legs = [
-            self.make_leg_transaction(record, leg_order, state=state) if state else None
+            self.make_leg_transaction(
+                record, leg_order, state=state,
+                **({'fulfillment_identifier': leg_1_fulfillment} if leg_order == 1 and leg_1_fulfillment else {}),
+            )
+            if state else None
             for leg_order, state in enumerate(leg_states, start=1)
         ]
         return record, legs
+
+    def fulfillment(self, transaction, unenrolled_at=None, course_id=None):
+        """
+        edx-enterprise's answer for FULFILLMENT_UUID, holding ``transaction``.
+        """
+        return {
+            'uuid': FULFILLMENT_UUID,
+            'transaction_id': str(transaction.uuid) if transaction else None,
+            'enterprise_course_enrollment': {
+                'enterprise_customer_user': 17,
+                'course_id': course_id or self.content_key,
+                'unenrolled_at': unenrolled_at,
+                'created': '2026-11-10T11:30:00Z',
+            },
+        }
 
     def fix(self, record):
         """
@@ -67,6 +94,11 @@ class FixTestMixin(ReconciliationTestMixin):
         assert record.fulfillment_identifier == fulfillment_identifier
         assert record.failure_reason == failure_reason
         assert [leg.state for leg in reconciliation.find_legs(record)] == leg_states
+
+    def assert_legs_committed_with_fulfillment(self, legs):
+        for leg in legs:
+            leg.refresh_from_db()
+            assert (leg.state, leg.fulfillment_identifier) == (COMMITTED, FULFILLMENT_UUID)
 
 
 @ddt.ddt
@@ -94,6 +126,109 @@ class FixPendingRecordTests(FixTestMixin, TestCase):
         )
         assert self.mock_event_bus.send_transaction_failed_event.call_count == sum(1 for s in leg_states if s)
         self.mock_enroll.assert_not_called()
+        self.mock_get_fulfillment.assert_not_called()
+
+    @ddt.data(
+        # F saved, every leg pending: the commit failed before any leg was committed.
+        [PENDING, PENDING],
+        # F saved, leg 1 committed: a commit failed after leg 1.
+        [COMMITTED, PENDING],
+    )
+    def test_fulfillment_holding_leg_1_commits_the_remaining_legs(self, leg_states):
+        record, legs = self.make_pending(
+            leg_states, FULFILLMENT_UUID, leg_1_fulfillment=FULFILLMENT_UUID,
+        )
+        self.mock_get_fulfillment.return_value = self.fulfillment(legs[0])
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_COMMITTED
+
+        self.mock_enroll.assert_not_called()
+        self.assert_states(record, SplitEnrollmentStates.COMMITTED, [COMMITTED, COMMITTED], FULFILLMENT_UUID)
+        self.assert_legs_committed_with_fulfillment(legs)
+        assert self.mock_event_bus.send_transaction_committed_event.call_count == leg_states.count(PENDING)
+
+    def test_fulfillment_holding_another_transaction_fails_the_split(self):
+        record, _ = self.make_pending([PENDING, PENDING], FULFILLMENT_UUID)
+        self.mock_get_fulfillment.return_value = self.fulfillment(self.make_single_redemption())
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_FAILED
+
+        self.assert_states(
+            record, SplitEnrollmentStates.FAILED, [FAILED, FAILED], FULFILLMENT_UUID,
+            failure_reason=reconciliation_fix.FAILURE_OTHER_TRANSACTION_ENROLLED,
+        )
+
+    def test_fulfillment_holding_another_transaction_with_a_committed_leg_needs_review(self):
+        record, _ = self.make_pending(
+            [COMMITTED, PENDING], FULFILLMENT_UUID, leg_1_fulfillment=FULFILLMENT_UUID,
+        )
+        self.mock_get_fulfillment.return_value = self.fulfillment(self.make_single_redemption())
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_MANUAL_REVIEW
+
+        self.assert_states(record, SplitEnrollmentStates.PENDING, [COMMITTED, PENDING], FULFILLMENT_UUID)
+
+    @ddt.data(True, False)
+    def test_revoked_fulfillment_commits_then_runs_the_revoke_handler(self, refunded):
+        record, legs = self.make_pending([PENDING, PENDING], FULFILLMENT_UUID)
+        fulfillment = self.fulfillment(legs[0], unenrolled_at='2026-11-10T11:45:00Z')
+        self.mock_get_fulfillment.return_value = fulfillment
+
+        with mock.patch.object(
+            reconciliation_fix, 'shared_handle_lc_enrollment_revoked', return_value=refunded,
+        ) as mock_revoke_handler:
+            outcome = self.fix(record)
+
+        assert outcome == (
+            reconciliation_fix.OUTCOME_COMMITTED_THEN_REFUNDED if refunded
+            else reconciliation_fix.OUTCOME_COMMITTED_UNENROLLED_NOT_REFUNDED
+        )
+        self.assert_states(record, SplitEnrollmentStates.COMMITTED, [COMMITTED, COMMITTED], FULFILLMENT_UUID)
+        mock_revoke_handler.assert_called_once_with(
+            fulfillment_uuid=mock.ANY,
+            transaction_uuid=legs[0].uuid,
+            enterprise_course_enrollment=fulfillment['enterprise_course_enrollment'],
+        )
+        assert str(mock_revoke_handler.call_args.kwargs['fulfillment_uuid']) == FULFILLMENT_UUID
+
+    @ddt.data(
+        # edx-enterprise has no such fulfillment.
+        {'error': http_error(404)},
+        # A licensed fulfillment holds no transaction.
+        {'fulfillment': {'uuid': FULFILLMENT_UUID, 'license_uuid': 'x', 'enterprise_course_enrollment': {}}},
+        # The fulfillment is for another course.
+        {'course_id': 'course-v1:edX+OtherX+2026'},
+    )
+    @ddt.unpack
+    def test_unexpected_fulfillment_needs_review_and_changes_nothing(self, error=None, fulfillment=None,
+                                                                     course_id=None):
+        record, legs = self.make_pending([PENDING, PENDING], FULFILLMENT_UUID)
+        self.mock_get_fulfillment.side_effect = error
+        self.mock_get_fulfillment.return_value = fulfillment or self.fulfillment(legs[0], course_id=course_id)
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_MANUAL_REVIEW
+
+        self.assert_states(record, SplitEnrollmentStates.PENDING, [PENDING, PENDING], FULFILLMENT_UUID)
+
+    @ddt.data(http_error(500), http_error(403), ReadTimeout())
+    def test_fulfillment_read_error_raises_and_changes_nothing(self, error):
+        record, _ = self.make_pending([PENDING, PENDING], FULFILLMENT_UUID)
+        self.mock_get_fulfillment.side_effect = error
+
+        with pytest.raises(type(error)):
+            self.fix(record)
+
+        self.assert_states(record, SplitEnrollmentStates.PENDING, [PENDING, PENDING], FULFILLMENT_UUID)
+
+    def test_committed_leg_with_another_fulfillment_needs_review(self):
+        record, legs = self.make_pending(
+            [COMMITTED, PENDING], FULFILLMENT_UUID, leg_1_fulfillment='another-fulfillment',
+        )
+        self.mock_get_fulfillment.return_value = self.fulfillment(legs[0])
+
+        assert self.fix(record) == reconciliation_fix.OUTCOME_MANUAL_REVIEW
+
+        self.assert_states(record, SplitEnrollmentStates.PENDING, [COMMITTED, PENDING], FULFILLMENT_UUID)
 
     def test_manual_review_action_changes_nothing(self):
         record, _ = self.make_pending([COMMITTED, CREATED], FULFILLMENT_UUID)
@@ -102,6 +237,7 @@ class FixPendingRecordTests(FixTestMixin, TestCase):
 
         self.assert_states(record, SplitEnrollmentStates.PENDING, [COMMITTED, CREATED], FULFILLMENT_UUID)
         self.mock_enroll.assert_not_called()
+        self.mock_get_fulfillment.assert_not_called()
 
     def test_record_settled_by_another_run_is_a_conflict(self):
         record, _ = self.make_pending([CREATED, CREATED])
@@ -113,9 +249,55 @@ class FixPendingRecordTests(FixTestMixin, TestCase):
             reconciliation_fix.fix_pending_record(stale_copy, legs, reconciliation.ACTION_FAIL_ALL_LEGS)
 
     def test_never_creates_a_transaction(self):
+        cases = [
+            ([CREATED, None], None, None),
+            ([COMMITTED, PENDING], FULFILLMENT_UUID, 0),
+        ]
         with mock.patch('openedx_ledger.api.create_transaction') as ledger_create, \
                 mock.patch('enterprise_subsidy.apps.subsidy.models.Subsidy.create_transaction') as subsidy_create:
-            record, _ = self.make_pending([CREATED, None])
-            self.fix(record)
+            for case, (leg_states, fulfillment_identifier, held_leg) in enumerate(cases):
+                self.content_key = f'course-v1:edX+Case{case}+2026'
+                record, legs = self.make_pending(
+                    leg_states, fulfillment_identifier, leg_1_fulfillment=fulfillment_identifier,
+                )
+                if held_leg is not None:
+                    self.mock_get_fulfillment.return_value = self.fulfillment(legs[held_leg])
+                self.fix(record)
         ledger_create.assert_not_called()
         subsidy_create.assert_not_called()
+
+
+# The revoke event handler's own switch doesn't apply: --fix calls the shared handler directly.
+@override_settings(ENABLE_HANDLE_LC_ENROLLMENT_REVOKED=False)
+class RevokedFulfillmentCascadeTests(FixTestMixin, TestCase):
+    """
+    A learner who unenrolled while their split was pending is refunded on both legs, through the real revoke handler
+    and the real refund cascade.
+    """
+    def setUp(self):
+        super().setUp()
+        # edx-enterprise's cancel-fulfillment answers 200 for an enrollment that is already canceled.
+        self.mock_oauth_client.return_value.post.return_value = MockResponse({}, 200)
+        for target, kwargs in (
+            ('signals.handlers.send_transaction_reversed_event', {}),
+            ('api.send_transaction_reversed_event', {}),
+            ('signals.handlers.ContentMetadataApi.get_content_metadata', {'return_value': {}}),
+        ):
+            patcher = mock.patch(f'enterprise_subsidy.apps.transaction.{target}', **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @mock.patch('enterprise_subsidy.apps.transaction.signals.handlers.unenrollment_can_be_refunded', return_value=True)
+    def test_refundable_unenrollment_reverses_both_legs(self, _):
+        record, legs = self.make_pending([PENDING, PENDING], FULFILLMENT_UUID)
+        self.mock_get_fulfillment.return_value = self.fulfillment(legs[0], unenrolled_at='2026-11-10T11:45:00Z')
+
+        with self.captureOnCommitCallbacks(execute=True):
+            assert self.fix(record) == reconciliation_fix.OUTCOME_COMMITTED_THEN_REFUNDED
+
+        record.refresh_from_db()
+        assert (record.state, record.is_live) == (SplitEnrollmentStates.REVERSED, None)
+        for leg in legs:
+            assert Reversal.objects.get(transaction_id=leg.uuid).state == COMMITTED
+        assert set(Transaction.objects.filter(uuid__in=[leg.uuid for leg in legs]).values_list(
+            'state', flat=True)) == {COMMITTED}

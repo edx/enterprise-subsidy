@@ -65,7 +65,8 @@ class ReconciliationTestMixin:
         record.refresh_from_db()
         return record
 
-    def make_leg_transaction(self, record, leg_order, state=TransactionStateChoices.PENDING, with_leg_row=True):
+    def make_leg_transaction(self, record, leg_order, state=TransactionStateChoices.PENDING, with_leg_row=True,
+                             **kwargs):
         """
         The ledger transaction for one leg, keyed like the split redemption keys it, optionally with its leg row.
         State REVERSED makes a committed transaction with a committed reversal.
@@ -76,6 +77,7 @@ class ReconciliationTestMixin:
             lms_user_id=record.lms_user_id,
             content_key=record.content_key,
             state=TransactionStateChoices.COMMITTED if state == REVERSED else state,
+            **kwargs,
         )
         if state == REVERSED:
             ReversalFactory(transaction=transaction)

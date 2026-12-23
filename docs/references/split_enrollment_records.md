@@ -210,15 +210,22 @@ ledger checks the balance before its idempotency lookup, so re-creating a leg th
 instead of returning the leg.
 
 ### `--fix` rules (ENT-12433)
-`--fix` acts only on `stale_pending` records. edx-enterprise's fulfillment F decides. Before the enroll may have
-happened, the split fails all legs; after it, it only rolls forward (KD-3).
+`--fix` acts only on `stale_pending` records. edx-enterprise's fulfillment F decides, read with
+`EnterpriseApiClient.get_fulfillment()`. Before the enroll may have happened, the split fails all legs; after it, it
+only rolls forward (KD-3).
 
 | Action | What `--fix` does | Outcome |
 |---|---|---|
 | `fail_all_legs` | rolls back every created or pending leg, then fails the record | `failed` |
+| `verify_fulfillment_then_commit`, `commit_remaining_legs` | F holds leg 1: commits the pending legs with F, then the record. If F's enrollment has `unenrolled_at`, it then runs `shared_handle_lc_enrollment_revoked()` for leg 1 (refund window applies; the cascade refunds the other legs). F holds another transaction: fails the legs and record | `committed`, `committed_then_refunded`, `committed_unenrolled_not_refunded`, `failed` |
 | anything else, or any check below fails | changes nothing; logs `[P1] SPLIT_RECONCILIATION_MANUAL_REVIEW` with the reason | `manual_review` |
 
+An outcome that stays unknown (a 5xx, a timeout, or any error but a 404 when reading F) is raised: the record stays
+pending and is tried on the next run.
+
 Gotchas:
+- **The fulfillment GET has no `is_revoked`.** Revoked means `enterprise_course_enrollment.unenrolled_at` is set. It
+  also needs `enterprise.can_access_admin_dashboard` (or staff) for the subsidy worker's OAuth user.
 - **Never fail legs when one is committed**: that would give the course away. It's a manual review instead.
 - **Every write is compare-and-set** (record still pending; legs re-read before each write), so a record that changed
   under the run raises `ReconciliationConflict` and is left for the next run.
