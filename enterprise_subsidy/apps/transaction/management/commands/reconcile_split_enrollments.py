@@ -1,5 +1,6 @@
 """
-Management command to find split enrollments that need attention and report what reconciliation would do with them.
+Management command to find split enrollments that need attention, report what reconciliation would do with them,
+and, with --fix, do it.
 """
 import argparse
 import logging
@@ -10,7 +11,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from enterprise_subsidy.apps.core.utils import localized_utcnow
-from enterprise_subsidy.apps.transaction import reconciliation
+from enterprise_subsidy.apps.transaction import reconciliation, reconciliation_fix
 from enterprise_subsidy.apps.transaction.models import SplitEnrollmentRecord
 
 logger = logging.getLogger(__name__)
@@ -31,12 +32,15 @@ def positive_int(value):
 class Command(BaseCommand):
     """
     Reports split enrollments that are stuck pending, stuck reversing, or duplicated by another live redemption, and
-    the action reconciliation would take for each. It never writes: --fix is disabled by
-    ENABLE_SPLIT_RECONCILIATION_FIX, and its rules aren't implemented yet.
+    the action reconciliation would take for each. Without --fix it never writes. With --fix (allowed only when
+    ENABLE_SPLIT_RECONCILIATION_FIX is set) it settles stale pending splits; see reconciliation_fix.py. Reversing splits
+    and duplicates are only reported (ENT-12434).
 
-    ./manage.py reconcile_split_enrollments [--record <uuid>] [--max-records 200]
+    ./manage.py reconcile_split_enrollments [--fix] [--record <uuid>] [--max-records 200]
     """
-    help = 'Report split enrollments that need reconciliation, and what would be done with them.'
+    help = 'Report split enrollments that need reconciliation, and what would be done with them; --fix does it.'
+    fix = False
+    mode = '[DRY RUN]'
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -57,10 +61,10 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        if options['fix']:
-            if not settings.ENABLE_SPLIT_RECONCILIATION_FIX:
-                raise CommandError('--fix is disabled. Set ENABLE_SPLIT_RECONCILIATION_FIX to enable it.')
-            raise CommandError('--fix rules are not implemented yet; run without --fix for a report.')
+        self.fix = options['fix']
+        self.mode = '[FIX]' if self.fix else '[DRY RUN]'
+        if self.fix and not settings.ENABLE_SPLIT_RECONCILIATION_FIX:
+            raise CommandError('--fix is disabled. Set ENABLE_SPLIT_RECONCILIATION_FIX to enable it.')
 
         records = SplitEnrollmentRecord.objects.all()
         if options['record']:
@@ -73,22 +77,27 @@ class Command(BaseCommand):
         if options['record'] and not selected:
             record = records.get()
             logger.info(
-                f'[DRY RUN] record={record.uuid} matched no rule: state={record.state} '
+                f'{self.mode} record={record.uuid} matched no rule: state={record.state} '
                 f'age={now - record.created} in_state={now - record.modified}.'
             )
 
         action_counts = Counter()
+        outcome_counts = Counter()
         errors = 0
         for record, rules in selected.values():
             try:
-                action_counts.update(self._report(now, record, rules, duplicates.get(record, [])))
+                actions, legs = self._report(now, record, rules, duplicates.get(record, []))
+                action_counts.update(actions)
+                if self.fix:
+                    outcome_counts[self._fix(record, rules, legs)] += 1
             except Exception:  # pylint: disable=broad-exception-caught
                 errors += 1
-                logger.exception(f'[DRY RUN] Failed to reconcile split enrollment record {record.uuid}.')
+                logger.exception(f'{self.mode} Failed to reconcile split enrollment record {record.uuid}.')
 
+        outcomes = f'outcomes={dict(sorted(outcome_counts.items()))}, ' if self.fix else ''
         logger.info(
-            f'[DRY RUN] Reconciliation run complete: {len(selected)} record(s) selected, '
-            f'actions={dict(sorted(action_counts.items()))}, errors={errors}.'
+            f'{self.mode} Reconciliation run complete: {len(selected)} record(s) selected, '
+            f'actions={dict(sorted(action_counts.items()))}, {outcomes}errors={errors}.'
         )
         if errors:
             raise CommandError(f'{errors} split enrollment record(s) could not be reconciled.')
@@ -120,16 +129,16 @@ class Command(BaseCommand):
                 rule_counts[rule] += 1
         if capped:
             logger.warning(
-                f'[DRY RUN] Hit --max-records={max_records}; the remaining records were not reported. '
-                'A dry run changes nothing, so the same records come first next time: raise '
+                f'{self.mode} Hit --max-records={max_records}; the remaining records were not reported. '
+                'Records left unsettled come first again next time (a dry run settles none): raise '
                 '--max-records or use --record.'
             )
-        logger.info(f'[DRY RUN] Selected per rule: {dict(rule_counts)}.')
+        logger.info(f'{self.mode} Selected per rule: {dict(rule_counts)}.')
         return selected, duplicates
 
     def _report(self, now, record, rules, duplicates):
         """
-        Logs one record's state, legs, actions and evidence. Returns the actions it would take.
+        Logs one record's state, legs, actions and evidence. Returns the actions it would take, and the legs.
         """
         actions = []
         evidence = f'fulfillment_identifier={record.fulfillment_identifier}'
@@ -146,8 +155,27 @@ class Command(BaseCommand):
         if reconciliation.RULE_STALE_PENDING in rules or reconciliation.RULE_STALE_REVERSING in rules:
             actions.append(reconciliation.describe_action(record, legs))
         logger.info(
-            f'[DRY RUN] record={record.uuid} state={record.state} age={now - record.created} '
+            f'{self.mode} record={record.uuid} state={record.state} age={now - record.created} '
             f'in_state={now - record.modified} rules={rules} '
             f'legs=[{"; ".join(str(leg) for leg in legs)}] actions={actions} evidence: {evidence}'
         )
-        return actions
+        return actions, legs
+
+    def _fix(self, record, rules, legs):
+        """
+        Settles one selected record and logs its state afterwards. Returns the outcome.
+        """
+        if reconciliation.RULE_DUPLICATE_LIVE_REDEMPTION in rules:
+            # Report-only (ENT-12434): acting on a split that shares its enrollment with another live redemption
+            # could take the enrollment from one of them. On-call resolves it.
+            return reconciliation_fix.OUTCOME_NO_ACTION_DUPLICATE
+        if reconciliation.RULE_STALE_PENDING not in rules:
+            return reconciliation_fix.OUTCOME_NO_ACTION_REVERSING
+        outcome = reconciliation_fix.fix_pending_record(record, legs, reconciliation.describe_action(record, legs))
+        record.refresh_from_db()
+        logger.info(
+            f'[FIX] record={record.uuid} outcome={outcome} state={record.state} '
+            f'fulfillment_identifier={record.fulfillment_identifier} '
+            f'legs=[{"; ".join(str(leg) for leg in reconciliation.find_legs(record))}]'
+        )
+        return outcome

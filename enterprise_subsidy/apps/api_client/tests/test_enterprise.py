@@ -120,10 +120,17 @@ class EnterpriseApiClientTests(TestCase):
             ),
         )
 
+    @ddt.data(
+        # enterprise-access asked for a late enrollment.
+        ({'allow_late_enrollment': True}, False),
+        # Reconciliation re-sends a split's enroll.
+        (None, True),
+    )
+    @ddt.unpack
     @mock.patch('enterprise_subsidy.apps.api_client.base_oauth.OAuthAPIClient', return_value=mock.MagicMock())
-    def test_successful_create_single_learner_enrollment_forced(self, mock_oauth_client):
+    def test_successful_create_single_learner_enrollment_forced(self, metadata, force_enrollment, mock_oauth_client):
         """
-        Test the enterprise client's ability to force a late enrollment when the enterprise-access service desires it.
+        Test the enterprise client's ability to force a late enrollment, from the transaction or the caller.
         """
         expected_reference_id = 'test-reference-id'
         mock_oauth_client.return_value.post.return_value = MockResponse(
@@ -145,11 +152,13 @@ class EnterpriseApiClientTests(TestCase):
             quantity=-1000,
             ledger=subsidy.ledger,
             idempotency_key=f"{subsidy.ledger.idempotency_key}--1000-abcd",
-            metadata={'allow_late_enrollment': True},  # The actual unique thing we're testing in this test.
+            metadata=metadata,  # The actual unique thing we're testing in this test.
         )
 
         enterprise_client = EnterpriseApiClient()
-        actual_reference_id = enterprise_client.enroll(self.user_id, self.courserun_key, transaction)
+        actual_reference_id = enterprise_client.enroll(
+            self.user_id, self.courserun_key, transaction, force_enrollment=force_enrollment,
+        )
 
         assert actual_reference_id == expected_reference_id
         mock_oauth_client().post.assert_called_with(

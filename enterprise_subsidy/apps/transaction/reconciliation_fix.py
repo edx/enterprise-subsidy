@@ -26,9 +26,16 @@ OUTCOME_COMMITTED = 'committed'
 OUTCOME_COMMITTED_THEN_REFUNDED = 'committed_then_refunded'
 OUTCOME_COMMITTED_UNENROLLED_NOT_REFUNDED = 'committed_unenrolled_not_refunded'
 OUTCOME_MANUAL_REVIEW = 'manual_review'
+OUTCOME_NO_ACTION_DUPLICATE = 'no_action_duplicate'
+OUTCOME_NO_ACTION_REVERSING = 'no_action_reversing'
 
 FAILURE_ENROLL_NOT_ATTEMPTED = 'reconciliation_enroll_not_attempted'
+FAILURE_ENROLLMENT_REJECTED = 'reconciliation_enrollment_rejected'
 FAILURE_OTHER_TRANSACTION_ENROLLED = 'reconciliation_other_transaction_enrolled'
+
+# 4xx answers to the enroll that say nothing about the enrollment itself (credentials, throttling, a timeout). The
+# outcome stays unknown, so they are raised like a 5xx and the split is tried again on the next run.
+UNKNOWN_ENROLL_STATUSES = frozenset({401, 403, 408, 429})
 
 
 class NeedsManualReview(Exception):
@@ -57,12 +64,14 @@ def manual_review(record, reason):
 def fix_pending_record(record, legs, action):
     """
     Carries out ``action``, which ``reconciliation.describe_action()`` chose for this stale pending record from its
-    ``legs``, and returns the outcome. Errors that leave the outcome unknown (a timeout or 5xx from edx-enterprise)
-    are raised, so the split stays pending for the next run.
+    ``legs``, and returns the outcome. Errors that leave the outcome unknown (a timeout or 5xx from edx-enterprise, a
+    malformed enroll response) are raised, so the split stays pending for the next run.
     """
     try:
         if action == reconciliation.ACTION_FAIL_ALL_LEGS:
             return _fail_legs(record, legs, FAILURE_ENROLL_NOT_ATTEMPTED)
+        if action == reconciliation.ACTION_RESEND_ENROLL:
+            return _resend_enroll(record, legs)
         if action in (reconciliation.ACTION_VERIFY_FULFILLMENT, reconciliation.ACTION_COMMIT_REMAINING_LEGS):
             return _settle_from_fulfillment(record, legs, record.fulfillment_identifier)
         raise NeedsManualReview(f'no rule settles {action}')
@@ -112,6 +121,48 @@ def _fail_legs(record, legs, failure_reason):
             tx.ledger.subsidy.rollback_transaction(tx)
     _transition(record, SplitEnrollmentStates.FAILED, failure_reason=failure_reason)
     return OUTCOME_FAILED
+
+
+def _resend_enroll(record, legs):
+    """
+    Every leg is pending and no fulfillment uuid F was saved, so the enroll may or may not have happened. Re-sending
+    it with leg 1's transaction id finds out: edx-enterprise's enroll is idempotent per learner and course, so it
+    returns the existing fulfillment or enrolls the learner. Then the fulfillment decides, as for a saved F.
+    """
+    others = reconciliation.other_live_redemptions(record)
+    if others:
+        # edx-enterprise re-links an existing fulfillment to whatever transaction it is sent, even an active one, so
+        # the re-send could take the enrollment away from another live redemption.
+        raise NeedsManualReview(f'other live transactions {others} exist for this enrollment')
+    transactions = _reread(legs)
+    if len(transactions) != len(record.planned_legs) or any(
+        tx.state != TransactionStateChoices.PENDING for tx in transactions
+    ):
+        raise ReconciliationConflict(f'The legs of {record} are no longer all pending.')
+    leg_1 = _leg_1(legs)
+    try:
+        fulfillment_uuid = leg_1.ledger.subsidy.enterprise_client.enroll(
+            record.lms_user_id,
+            record.content_key,
+            leg_1,
+            # The enrollment deadline may have passed since the first attempt. If that attempt did enroll the learner,
+            # a refused re-send would fail the split and leave the course free.
+            force_enrollment=True,
+        )
+    except HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status is None or not 400 <= status < 500 or status in UNKNOWN_ENROLL_STATUSES:
+            raise
+        logger.warning(f'[FIX] record={record.uuid} edx-enterprise refused the re-sent enroll with {status}.')
+        return _fail_legs(record, legs, FAILURE_ENROLLMENT_REJECTED)
+
+    saved = SplitEnrollmentRecord.objects.filter(
+        uuid=record.uuid, state=SplitEnrollmentStates.PENDING, fulfillment_identifier__isnull=True,
+    ).update(fulfillment_identifier=fulfillment_uuid, modified=localized_utcnow())
+    if not saved:
+        raise ReconciliationConflict(f'{record} changed while its enroll was re-sent.')
+    record.refresh_from_db()
+    return _settle_from_fulfillment(record, legs, fulfillment_uuid)
 
 
 def _settle_from_fulfillment(record, legs, fulfillment_uuid):
