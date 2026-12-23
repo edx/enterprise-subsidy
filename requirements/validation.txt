@@ -14,14 +14,14 @@ anyio==4.16.0
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   httpx2
-asgiref==3.13.0
+asgiref==3.14.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   django
     #   django-cors-headers
     #   social-auth-app-django
-astroid==4.4.0
+astroid==4.4.2
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -35,7 +35,7 @@ attrs==26.1.0
     #   jsonschema
     #   openedx-events
     #   referencing
-authlib==1.9.11
+authlib==1.10.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -158,7 +158,7 @@ dill==0.4.1
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   pylint
-distlib==0.4.4
+distlib==0.4.5
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -242,7 +242,7 @@ django-test-migrations==1.7.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
-django-waffle==5.0.0
+django-waffle==6.0.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -267,7 +267,7 @@ dnspython==2.9.2
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   pymongo
-docutils==0.23.1
+docutils==0.23.2
     # via
     #   -r requirements/quality.txt
     #   readme-renderer
@@ -310,7 +310,7 @@ edx-django-utils==8.2.1
     #   getsmarter-api-clients
     #   openedx-events
     #   openedx-ledger
-edx-drf-extensions==10.11.0
+edx-drf-extensions==10.11.1
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -349,7 +349,7 @@ factory-boy==3.3.3
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
-faker==40.69.0
+faker==40.83.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -360,7 +360,7 @@ fastavro==1.14.0
     #   -r requirements/test.txt
     #   confluent-kafka
     #   openedx-events
-filelock==4.4.1
+filelock==4.7.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -390,7 +390,7 @@ id==1.6.1
     # via
     #   -r requirements/quality.txt
     #   twine
-idna==3.21
+idna==3.22
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -470,7 +470,7 @@ kombu==5.7.0
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   celery
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
     # via
     #   -r requirements/quality.txt
     #   rich
@@ -518,11 +518,11 @@ oauthlib==4.0.1
     #   getsmarter-api-clients
     #   requests-oauthlib
     #   social-auth-core
-openedx-atlas==0.7.2
+openedx-atlas==1.0.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
-openedx-events==11.3.0
+openedx-events==11.4.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -542,7 +542,7 @@ packaging==26.4
     #   tox
     #   twine
     #   virtualenv
-platformdirs==4.14.10
+platformdirs==4.16.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -580,7 +580,7 @@ pycparser==3.12
     #   cffi
 pydocstyle==6.3.0
     # via -r requirements/quality.txt
-pygments==2.21.0
+pygments==2.21.1
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -596,7 +596,7 @@ pyjwt[crypto]==2.15.1
     #   edx-drf-extensions
     #   edx-rest-api-client
     #   social-auth-core
-pylint==4.1.5
+pylint==4.2.1
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -624,7 +624,7 @@ pymemcache==4.0.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
-pymongo==4.20.2
+pymongo==4.20.3
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -634,7 +634,7 @@ pynacl==1.6.2
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   edx-django-utils
-pyproject-api==1.13.0
+pyproject-api==1.14.2
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -658,7 +658,7 @@ python-dateutil==2.9.0.post0
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   celery
-python-discovery==1.9.11
+python-discovery==1.9.15
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -681,7 +681,7 @@ pytz==2026.6
     #   drf-yasg
     #   getsmarter-api-clients
     #   openedx-ledger
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -695,7 +695,7 @@ readme-renderer==46.0
     # via
     #   -r requirements/quality.txt
     #   twine
-redis==8.2.0
+redis==8.2.1
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -817,7 +817,7 @@ tomlkit==0.15.3
     #   -r requirements/test.txt
     #   edx-lint
     #   pylint
-tox==4.68.0
+tox==4.71.1
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -834,6 +834,7 @@ typing-extensions==4.16.0
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
     #   anyio
+    #   authlib
     #   click-repl
     #   edx-opaque-keys
     #   httpx2
@@ -851,7 +852,7 @@ uritemplate==4.2.0
     #   -r requirements/test.txt
     #   drf-spectacular
     #   drf-yasg
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt
@@ -866,7 +867,7 @@ vine==5.1.0
     #   amqp
     #   celery
     #   kombu
-virtualenv==21.17.0
+virtualenv==21.19.0
     # via
     #   -r requirements/quality.txt
     #   -r requirements/test.txt

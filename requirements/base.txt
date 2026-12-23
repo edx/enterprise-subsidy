@@ -8,7 +8,7 @@ amqp==5.4.2
     # via kombu
 anyio==4.16.0
     # via httpx2
-asgiref==3.13.0
+asgiref==3.14.0
     # via
     #   django
     #   django-cors-headers
@@ -19,7 +19,7 @@ attrs==26.1.0
     #   jsonschema
     #   openedx-events
     #   referencing
-authlib==1.9.11
+authlib==1.10.0
     # via confluent-kafka
 avro==1.12.2
     # via confluent-kafka
@@ -126,7 +126,7 @@ django-simple-history==3.4.0
     #   -c requirements/constraints.txt
     #   -r requirements/base.in
     #   openedx-ledger
-django-waffle==5.0.0
+django-waffle==6.0.0
     # via
     #   -r requirements/base.in
     #   edx-django-utils
@@ -170,7 +170,7 @@ edx-django-utils==8.2.1
     #   getsmarter-api-clients
     #   openedx-events
     #   openedx-ledger
-edx-drf-extensions==10.11.0
+edx-drf-extensions==10.11.1
     # via
     #   -r requirements/base.in
     #   edx-rbac
@@ -203,7 +203,7 @@ httpcore2==2.18.1
     # via httpx2
 httpx2==2.18.1
     # via confluent-kafka
-idna==3.21
+idna==3.22
     # via
     #   anyio
     #   httpx2
@@ -242,9 +242,9 @@ oauthlib==4.0.1
     #   getsmarter-api-clients
     #   requests-oauthlib
     #   social-auth-core
-openedx-atlas==0.7.2
+openedx-atlas==1.0.0
     # via -r requirements/base.in
-openedx-events==11.3.0
+openedx-events==11.4.0
     # via
     #   -r requirements/base.in
     #   edx-event-bus-kafka
@@ -270,7 +270,7 @@ pyjwt[crypto]==2.15.1
     #   social-auth-core
 pymemcache==4.0.0
     # via -r requirements/base.in
-pymongo==4.20.2
+pymongo==4.20.3
     # via edx-opaque-keys
 pynacl==1.6.2
     # via edx-django-utils
@@ -287,14 +287,14 @@ pytz==2026.6
     #   drf-yasg
     #   getsmarter-api-clients
     #   openedx-ledger
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   code-annotations
     #   drf-spectacular
     #   drf-yasg
     #   edx-django-release-util
     #   swagger-spec-validator
-redis==8.2.0
+redis==8.2.1
     # via openedx-ledger
 referencing==0.37.0
     # via
@@ -356,6 +356,7 @@ truststore==0.10.5
 typing-extensions==4.16.0
     # via
     #   anyio
+    #   authlib
     #   click-repl
     #   edx-opaque-keys
     #   httpx2
@@ -367,7 +368,7 @@ uritemplate==4.2.0
     # via
     #   drf-spectacular
     #   drf-yasg
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
 vine==5.1.0
     # via
